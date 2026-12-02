@@ -14,7 +14,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.connection.stream.Consumer;
 import org.springframework.data.redis.connection.stream.MapRecord;
+import org.springframework.data.redis.connection.stream.ReadOffset;
+import org.springframework.data.redis.connection.stream.StreamOffset;
 import org.springframework.data.redis.connection.stream.StreamRecords;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.stream.StreamListener;
@@ -24,7 +27,8 @@ class RedisStreamConsumersTest {
 	private static final RedisStreamsProperties.ConsumerSettings READ_FAST = new RedisStreamsProperties.ConsumerSettings(
 			Duration.ofMillis(200), 10, Duration.ofMillis(100), Duration.ofSeconds(5));
 
-	private static final RedisStreamsProperties FAST = new RedisStreamsProperties(READ_FAST);
+	private static final RedisStreamsProperties FAST = new RedisStreamsProperties(READ_FAST,
+			new RedisStreamsProperties.ReclaimSettings(Duration.ofHours(1), Duration.ofSeconds(30), 100));
 
 	@Test
 	void deliversNewEntriesAndLeavesThemPendingUntilTheListenerAcknowledges() throws Exception {
@@ -68,6 +72,26 @@ class RedisStreamConsumersTest {
 
 		assertThat(received.poll(5, TimeUnit.SECONDS)).isEqualTo("2");
 		consumers.stop();
+		factory.destroy();
+	}
+
+	@Test
+	void takesOverAnEntryAnotherConsumerReadButNeverAcknowledged() throws Exception {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		BlockingQueue<MapRecord<String, String, String>> received = new LinkedBlockingQueue<>();
+		var subscription = new RedisStreamSubscription(stream, "g", "c1", received::add);
+		var consumers = new RedisStreamConsumers(factory, redis, List.of(subscription), FAST);
+		add(redis, stream, "n", "1");
+		redis.opsForStream().createGroup(stream, ReadOffset.from("0"), "g");
+		readAsGoneConsumer(redis, stream);
+
+		consumers.reclaim(subscription, Duration.ZERO);
+
+		var entry = received.poll(1, TimeUnit.SECONDS);
+		assertThat(entry).isNotNull();
+		assertThat(entry.getValue()).containsEntry("n", "1");
 		factory.destroy();
 	}
 
@@ -128,6 +152,28 @@ class RedisStreamConsumersTest {
 	}
 
 	@Test
+	void takesOverAbandonedEntriesOnItsOwnSchedule() throws Exception {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		BlockingQueue<String> received = new LinkedBlockingQueue<>();
+		var properties = new RedisStreamsProperties(READ_FAST,
+				new RedisStreamsProperties.ReclaimSettings(Duration.ofMillis(200), Duration.ofMillis(200), 100));
+		var consumers = new RedisStreamConsumers(factory, redis,
+				List.of(new RedisStreamSubscription(stream, "g", "c1", entry -> received.add(entry.getValue().get("n")))),
+				properties);
+		redis.opsForStream().createGroup(stream, ReadOffset.from("0"), "g");
+		add(redis, stream, "n", "1");
+		readAsGoneConsumer(redis, stream);
+
+		consumers.start();
+
+		assertThat(received.poll(5, TimeUnit.SECONDS)).isEqualTo("1");
+		consumers.stop();
+		factory.destroy();
+	}
+
+	@Test
 	void readsAgainAfterAStopAndAStart() throws Exception {
 		var factory = RedisContainer.connectionFactory();
 		var redis = RedisContainer.template(factory);
@@ -154,7 +200,8 @@ class RedisStreamConsumersTest {
 		var stream = "s-" + UUID.randomUUID();
 		var properties = new RedisStreamsProperties(
 				new RedisStreamsProperties.ConsumerSettings(Duration.ofMillis(200), 10, Duration.ofMillis(500),
-						Duration.ofSeconds(5)));
+						Duration.ofSeconds(5)),
+				new RedisStreamsProperties.ReclaimSettings(Duration.ofHours(1), Duration.ofSeconds(30), 100));
 		var consumers = new RedisStreamConsumers(factory, redis,
 				List.of(new RedisStreamSubscription(stream, "g", "c1", entry -> {})), properties);
 		consumers.start();
@@ -175,6 +222,11 @@ class RedisStreamConsumersTest {
 				connection.serverCommands().info("commandstats"));
 		var line = stats.getProperty("cmdstat_xreadgroup", "calls=0,");
 		return Long.parseLong(line.substring("calls=".length(), line.indexOf(',')));
+	}
+
+	private static void readAsGoneConsumer(StringRedisTemplate redis, String stream) {
+		redis.<String, String> opsForStream().read(Consumer.from("g", "gone"),
+				StreamOffset.create(stream, ReadOffset.lastConsumed()));
 	}
 
 	private static void add(StringRedisTemplate redis, String stream, String field, String value) {
