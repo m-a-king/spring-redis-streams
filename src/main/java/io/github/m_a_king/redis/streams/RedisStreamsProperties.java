@@ -25,7 +25,7 @@ public record RedisStreamsProperties(@DefaultValue ConsumerSettings consumer, @D
 	/**
 	 * @param interval pause between scans for abandoned entries
 	 * @param abandonedAfter idle time after which a pending entry is taken over
-	 * @param batchSize most entries taken over per stream per scan
+	 * @param batchSize how many abandoned entries a scan looks up at once; it goes on until it saw all of them
 	 */
 	public record ReclaimSettings(@DefaultValue("30s") Duration interval, @DefaultValue("30s") Duration abandonedAfter,
 			@DefaultValue("100") long batchSize) {

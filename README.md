@@ -47,7 +47,7 @@ The same entry can arrive more than once, so the listener must tolerate duplicat
 | `redis-streams.consumer.stop-timeout` | `10s` | How long shutdown waits for entries being handled |
 | `redis-streams.reclaim.interval` | `30s` | Pause between scans for abandoned entries |
 | `redis-streams.reclaim.abandoned-after` | `30s` | Idle time after which an entry is taken over |
-| `redis-streams.reclaim.batch-size` | `100` | Most entries taken over per stream and scan |
+| `redis-streams.reclaim.batch-size` | `100` | How many abandoned entries a scan looks up at once |
 
 ## Known limitations
 

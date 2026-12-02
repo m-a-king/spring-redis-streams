@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -15,6 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.data.domain.Range;
 import org.springframework.data.redis.connection.stream.Consumer;
 import org.springframework.data.redis.connection.stream.MapRecord;
 import org.springframework.data.redis.connection.stream.ReadOffset;
@@ -260,6 +262,35 @@ class RedisStreamConsumersTest {
 		consumers.stop();
 
 		assertThat(finished).isTrue();
+		factory.destroy();
+	}
+
+	@Test
+	void takesOverEveryAbandonedEntryInOrderOneAtATime() {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		var handled = new ArrayList<String>();
+		var deliveriesOfLast = new ArrayList<Long>();
+		var subscription = new RedisStreamSubscription(stream, "g", "c1", entry -> {
+			handled.add(entry.getValue().get("n"));
+			var all = redis.opsForStream().pending(stream, "g", Range.unbounded(), 100).toList();
+			deliveriesOfLast.add(all.get(all.size() - 1).getTotalDeliveryCount());
+			throw new IllegalStateException("always fails");
+		});
+		var twoAtOnce = new RedisStreamsProperties(READ_FAST,
+				new RedisStreamsProperties.ReclaimSettings(Duration.ofHours(1), Duration.ofSeconds(30), 2));
+		var consumers = new RedisStreamConsumers(factory, redis, List.of(subscription), twoAtOnce);
+		redis.opsForStream().createGroup(stream, ReadOffset.from("0"), "g");
+		for (int i = 1; i <= 5; i++) {
+			add(redis, stream, "n", String.valueOf(i));
+		}
+		readAsGoneConsumer(redis, stream);
+
+		consumers.reclaim(subscription, Duration.ZERO);
+
+		assertThat(handled).containsExactly("1", "2", "3", "4", "5");
+		assertThat(deliveriesOfLast).containsExactly(1L, 1L, 1L, 1L, 2L);
 		factory.destroy();
 	}
 

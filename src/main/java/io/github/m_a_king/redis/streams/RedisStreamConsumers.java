@@ -9,6 +9,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -118,7 +119,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 	}
 
 	void reclaim(RedisStreamSubscription subscription, Duration abandonedAfter) {
-		reclaimer.reclaim(subscription, abandonedAfter);
+		reclaimer.reclaim(subscription, abandonedAfter, () -> false);
 	}
 
 	private void register(StreamMessageListenerContainer<String, MapRecord<String, String, String>> container,
@@ -174,7 +175,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 				continue;
 			}
 			try {
-				workers.execute(() -> reclaimAndRelease(subscription));
+				workers.execute(() -> reclaimAndRelease(subscription, workers::isShutdown));
 			}
 			catch (RejectedExecutionException e) {
 				reclaiming.remove(subscription);
@@ -182,9 +183,9 @@ public class RedisStreamConsumers implements SmartLifecycle {
 		}
 	}
 
-	private void reclaimAndRelease(RedisStreamSubscription subscription) {
+	private void reclaimAndRelease(RedisStreamSubscription subscription, BooleanSupplier stopped) {
 		try {
-			reclaimer.reclaim(subscription, reclaim.abandonedAfter());
+			reclaimer.reclaim(subscription, reclaim.abandonedAfter(), stopped);
 		}
 		catch (RuntimeException e) {
 			log.warn("Could not take over entries of stream {}: {}", subscription.stream(), e.getMessage());

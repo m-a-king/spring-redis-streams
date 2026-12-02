@@ -2,6 +2,7 @@ package io.github.m_a_king.redis.streams;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,26 +29,45 @@ class RedisStreamReclaimer {
 		this.batchSize = batchSize;
 	}
 
-	void reclaim(RedisStreamSubscription subscription, Duration abandonedAfter) {
-		var ids = redis.opsForStream()
-				.pending(subscription.stream(), subscription.group(), Range.unbounded(), batchSize, abandonedAfter)
-				.stream()
-				.map(PendingMessage::getId)
-				.toArray(RecordId[]::new);
-		if (ids.length == 0) {
-			return;
+	void reclaim(RedisStreamSubscription subscription, Duration abandonedAfter, BooleanSupplier stopped) {
+		Range<String> range = Range.unbounded();
+		List<PendingMessage> page;
+		do {
+			page = redis.opsForStream()
+					.pending(subscription.stream(), subscription.group(), range, batchSize, abandonedAfter)
+					.toList();
+			for (var pending : page) {
+				if (stopped.getAsBoolean()) {
+					return;
+				}
+				takeOver(subscription, pending, abandonedAfter);
+			}
+			if (!page.isEmpty()) {
+				range = Range.rightUnbounded(Range.Bound.inclusive(following(page.get(page.size() - 1).getId())));
+			}
 		}
-		List<MapRecord<String, String, String>> taken = redis.<String, String> opsForStream()
-				.claim(subscription.stream(), subscription.group(), subscription.consumer(), abandonedAfter, ids);
-		taken.forEach(entry -> handle(subscription, entry));
+		while (!page.isEmpty() && page.size() == batchSize);
 	}
 
-	// One failing entry must not keep the rest of the batch from being handled; it stays pending for the next scan.
+	// Spring Data Redis treats an exclusive bound of XPENDING as inclusive, so the next id is spelled out.
+	private static String following(RecordId id) {
+		return id.getTimestamp() + "-" + (id.getSequence() + 1);
+	}
+
+	// One at a time and right before handling it: claiming counts as a delivery and restarts the idle time, so entries
+	// claimed together would be counted as delivered, or taken by another instance, while still waiting for their turn.
+	private void takeOver(RedisStreamSubscription subscription, PendingMessage pending, Duration abandonedAfter) {
+		redis.<String, String> opsForStream()
+				.claim(subscription.stream(), subscription.group(), subscription.consumer(), abandonedAfter, pending.getId())
+				.forEach(entry -> handle(subscription, entry));
+	}
+
+	// One failing entry must not keep the others from being handled; it stays pending for the next scan.
 	private void handle(RedisStreamSubscription subscription, MapRecord<String, String, String> entry) {
 		try {
 			entryHandler.handle(subscription, entry);
 		}
-		catch (Exception e) {
+		catch (RuntimeException e) {
 			log.warn("Could not handle taken-over entry {} of stream {}", entry.getId(), subscription.stream(), e);
 		}
 	}
