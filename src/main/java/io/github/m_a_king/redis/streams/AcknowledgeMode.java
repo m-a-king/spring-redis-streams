@@ -1,0 +1,24 @@
+package io.github.m_a_king.redis.streams;
+
+/**
+ * What happens to an entry once the listener returned normally. An entry whose listener threw is never acknowledged.
+ */
+public enum AcknowledgeMode {
+
+	/**
+	 * Acknowledge the entry and leave it in the stream.
+	 */
+	ACKNOWLEDGE,
+
+	/**
+	 * Acknowledge the entry and delete it from the stream if no other consumer group still has to acknowledge it. With
+	 * several groups all of them need this mode: the last one to acknowledge is the one that deletes. Needs Redis 8.2 or
+	 * later, which is checked at startup.
+	 */
+	ACKNOWLEDGE_AND_DELETE,
+
+	/**
+	 * Leave acknowledging to the listener.
+	 */
+	MANUAL
+}

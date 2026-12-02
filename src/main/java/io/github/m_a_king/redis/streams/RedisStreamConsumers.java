@@ -34,7 +34,7 @@ import io.github.m_a_king.redis.streams.RedisStreamsProperties.ReclaimSettings;
  * Reads every {@link RedisStreamSubscription} and periodically takes over its abandoned entries.
  * <p>
  * Spring Data Redis' container stops reading on the first error and acknowledges entries on delivery by default;
- * both are switched off here. Stopping happens in the lifecycle phase so entries being handled can finish before the
+ * both are switched off here, and an entry is acknowledged only after its listener returned. Stopping happens in the lifecycle phase so entries being handled can finish before the
  * connection factory closes its connections.
  */
 public class RedisStreamConsumers implements SmartLifecycle {
@@ -64,7 +64,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 		this.subscriptions = List.copyOf(subscriptions);
 		this.consumer = properties.consumer();
 		this.reclaim = properties.reclaim();
-		this.entryHandler = new RedisStreamEntryHandler();
+		this.entryHandler = new RedisStreamEntryHandler(redis);
 		this.reclaimer = new RedisStreamReclaimer(redis, entryHandler, reclaim.batchSize());
 	}
 
@@ -124,6 +124,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 	private void register(StreamMessageListenerContainer<String, MapRecord<String, String, String>> container,
 			RedisStreamSubscription subscription) {
 		createGroupIfAbsent(subscription);
+		entryHandler.verifySupported(subscription);
 		container.register(StreamReadRequest.builder(StreamOffset.create(subscription.stream(), ReadOffset.lastConsumed()))
 				.consumer(Consumer.from(subscription.group(), subscription.consumer()))
 				.autoAcknowledge(false)

@@ -12,22 +12,30 @@ Declare a subscription as a bean:
 
 ```java
 @Bean
-RedisStreamSubscription orders(StringRedisTemplate redis, Billing billing) {
-    return new RedisStreamSubscription("orders", "billing", "billing-" + UUID.randomUUID(), entry -> {
-        billing.charge(entry.getValue());
-        redis.opsForStream().acknowledge("billing", entry);
-    });
+RedisStreamSubscription orders(Billing billing) {
+    return new RedisStreamSubscription("orders", "billing", "billing-" + UUID.randomUUID(),
+            entry -> billing.charge(entry.getValue()));
 }
 ```
 
 The arguments are the stream, the consumer group, this instance's consumer name and the listener. On top of Spring Data Redis' listener container you get:
 
-- **Acknowledgement by the listener.** An entry stays pending until your code acknowledges it.
+- **Acknowledgement after handling.** An entry is acknowledged when your listener returns and stays pending when it throws.
 - **Reading that survives errors.** An exception does not end the subscription, and a deleted stream or group is created again.
 - **Take-over of abandoned entries.** Entries another consumer read but did not acknowledge in time are handed to your listener.
 - **Graceful shutdown.** Entries being handled can finish before the Redis connection closes.
 
-The same entry can arrive more than once, even concurrently if handling takes longer than `abandoned-after`, so the listener must tolerate duplicates.
+The same entry can arrive more than once, so the listener must tolerate duplicates. It can even arrive concurrently if it is not finished within `abandoned-after` of being read, which includes waiting for the entries read together with it.
+
+### Acknowledgement
+
+`subscription.withAcknowledgeMode(...)` changes what happens to a handled entry:
+
+| Mode | Effect |
+|---|---|
+| `ACKNOWLEDGE` (default) | Acknowledged, stays in the stream |
+| `ACKNOWLEDGE_AND_DELETE` | Acknowledged, and deleted if no other group still has to acknowledge it. Use it in every group of the stream. Needs Redis 8.2 |
+| `MANUAL` | Nothing, your listener acknowledges |
 
 ## Configuration
 

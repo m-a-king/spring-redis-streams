@@ -1,6 +1,7 @@
 package io.github.m_a_king.redis.streams;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Duration;
 import java.util.List;
@@ -19,8 +20,10 @@ import org.springframework.data.redis.connection.stream.MapRecord;
 import org.springframework.data.redis.connection.stream.ReadOffset;
 import org.springframework.data.redis.connection.stream.StreamOffset;
 import org.springframework.data.redis.connection.stream.StreamRecords;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.stream.StreamListener;
+import org.testcontainers.containers.GenericContainer;
 
 class RedisStreamConsumersTest {
 
@@ -31,7 +34,28 @@ class RedisStreamConsumersTest {
 			new RedisStreamsProperties.ReclaimSettings(Duration.ofHours(1), Duration.ofSeconds(30), 100));
 
 	@Test
-	void deliversNewEntriesAndLeavesThemPendingUntilTheListenerAcknowledges() throws Exception {
+	void leavesAcknowledgingToTheListenerInManualMode() throws Exception {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		BlockingQueue<MapRecord<String, String, String>> received = new LinkedBlockingQueue<>();
+		var consumers = new RedisStreamConsumers(factory, redis,
+				List.of(new RedisStreamSubscription(stream, "g", "c1", received::add)
+						.withAcknowledgeMode(AcknowledgeMode.MANUAL)), FAST);
+
+		consumers.start();
+		add(redis, stream, "n", "1");
+		var entry = received.poll(5, TimeUnit.SECONDS);
+		consumers.stop();
+
+		assertThat(entry).isNotNull();
+		assertThat(entry.getValue()).containsEntry("n", "1");
+		assertThat(pending(redis, stream, "g")).isEqualTo(1);
+		factory.destroy();
+	}
+
+	@Test
+	void acknowledgesAnEntryTheListenerHandledAndKeepsItInTheStream() throws Exception {
 		var factory = RedisContainer.connectionFactory();
 		var redis = RedisContainer.template(factory);
 		var stream = "s-" + UUID.randomUUID();
@@ -41,12 +65,75 @@ class RedisStreamConsumersTest {
 
 		consumers.start();
 		add(redis, stream, "n", "1");
-		var entry = received.poll(5, TimeUnit.SECONDS);
-
-		assertThat(entry).isNotNull();
-		assertThat(entry.getValue()).containsEntry("n", "1");
-		assertThat(redis.opsForStream().pending(stream, "g").getTotalPendingMessages()).isEqualTo(1);
+		assertThat(received.poll(5, TimeUnit.SECONDS)).isNotNull();
 		consumers.stop();
+
+		assertThat(pending(redis, stream, "g")).isZero();
+		assertThat(redis.opsForStream().size(stream)).isEqualTo(1);
+		factory.destroy();
+	}
+
+	@Test
+	void leavesAnEntryPendingWhenTheListenerThrows() throws Exception {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		var called = new CountDownLatch(1);
+		var consumers = new RedisStreamConsumers(factory, redis,
+				List.of(new RedisStreamSubscription(stream, "g", "c1", entry -> {
+					called.countDown();
+					throw new IllegalStateException("always fails");
+				})), FAST);
+
+		consumers.start();
+		add(redis, stream, "n", "1");
+		assertThat(called.await(5, TimeUnit.SECONDS)).isTrue();
+		consumers.stop();
+
+		assertThat(pending(redis, stream, "g")).isEqualTo(1);
+		factory.destroy();
+	}
+
+	@Test
+	void refusesToStartWhenRedisCannotDeleteAcknowledgedEntries() {
+		try (var old = new GenericContainer<>("redis:7.4-alpine").withExposedPorts(6379)) {
+			old.start();
+			var factory = new LettuceConnectionFactory(old.getHost(), old.getMappedPort(6379));
+			factory.afterPropertiesSet();
+			factory.start();
+			var consumers = new RedisStreamConsumers(factory, RedisContainer.template(factory),
+					List.of(new RedisStreamSubscription("s", "g", "c1", entry -> {})
+							.withAcknowledgeMode(AcknowledgeMode.ACKNOWLEDGE_AND_DELETE)), FAST);
+
+			assertThatThrownBy(consumers::start).rootCause().hasMessageContaining("unknown command");
+			factory.destroy();
+		}
+	}
+
+	@Test
+	void deletesAnEntryOnlyAfterEveryGroupAcknowledgedIt() throws Exception {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		BlockingQueue<MapRecord<String, String, String>> received = new LinkedBlockingQueue<>();
+		var subscription = new RedisStreamSubscription(stream, "g1", "c1", received::add)
+				.withAcknowledgeMode(AcknowledgeMode.ACKNOWLEDGE_AND_DELETE);
+		var first = new RedisStreamConsumers(factory, redis, List.of(subscription), FAST);
+		var second = new RedisStreamConsumers(factory, redis, List.of(new RedisStreamSubscription(stream, "g2", "c1",
+				received::add, AcknowledgeMode.ACKNOWLEDGE_AND_DELETE)), FAST);
+		add(redis, stream, "n", "1");
+		redis.opsForStream().createGroup(stream, ReadOffset.from("0"), "g2");
+
+		first.start();
+		assertThat(received.poll(5, TimeUnit.SECONDS)).isNotNull();
+		first.stop();
+		var afterFirst = redis.opsForStream().size(stream);
+		second.start();
+		assertThat(received.poll(5, TimeUnit.SECONDS)).isNotNull();
+		second.stop();
+
+		assertThat(afterFirst).isEqualTo(1);
+		assertThat(redis.opsForStream().size(stream)).isZero();
 		factory.destroy();
 	}
 
@@ -116,6 +203,7 @@ class RedisStreamConsumersTest {
 		var entry = received.poll(1, TimeUnit.SECONDS);
 		assertThat(entry).isNotNull();
 		assertThat(entry.getValue()).containsEntry("n", "1");
+		assertThat(pending(redis, stream, "g")).isZero();
 		factory.destroy();
 	}
 
@@ -239,6 +327,10 @@ class RedisStreamConsumersTest {
 		assertThat(readGroupCalls(redis) - before).isLessThanOrEqualTo(6);
 		consumers.stop();
 		factory.destroy();
+	}
+
+	private static long pending(StringRedisTemplate redis, String stream, String group) {
+		return redis.opsForStream().pending(stream, group).getTotalPendingMessages();
 	}
 
 	private static long readGroupCalls(StringRedisTemplate redis) {
