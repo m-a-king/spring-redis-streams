@@ -8,7 +8,18 @@ This library only consumes. To send Spring Modulith events to Redis Streams, see
 
 ## Usage
 
-Declare a subscription as a bean:
+Annotate a bean method with the stream and the consumer group:
+
+```java
+@RedisStreamListener(stream = "orders", group = "billing")
+void charge(Map<String, String> order) {
+    // ...
+}
+```
+
+The argument is either the fields as `Map<String, String>` or the whole entry as `MapRecord<String, String, String>`. Attributes can contain `${...}` placeholders.
+
+A subscription can also be declared as a bean. The arguments are the stream, the consumer group, this instance's consumer name and the listener:
 
 ```java
 @Bean
@@ -18,7 +29,7 @@ RedisStreamSubscription orders(Billing billing) {
 }
 ```
 
-The arguments are the stream, the consumer group, this instance's consumer name and the listener. On top of Spring Data Redis' listener container you get:
+On top of Spring Data Redis' listener container you get:
 
 - **Acknowledgement after handling.** An entry is acknowledged when your listener returns and stays pending when it throws.
 - **Reading that survives errors.** An exception does not end the subscription, and a deleted stream or group is created again.
@@ -30,7 +41,7 @@ The same entry can arrive more than once, so the listener must tolerate duplicat
 
 ### Acknowledgement
 
-`subscription.withAcknowledgeMode(...)` changes what happens to a handled entry:
+`acknowledgeMode` on the annotation, or `withAcknowledgeMode(...)` on a subscription, changes what happens to a handled entry:
 
 | Mode | Effect |
 |---|---|
@@ -43,9 +54,18 @@ The same entry can arrive more than once, so the listener must tolerate duplicat
 After `redis-streams.reclaim.max-deliveries` deliveries an entry no longer goes to the listener. What happens then is up to you:
 
 ```java
-new RedisStreamSubscription("orders", "billing", consumer, listener)
-        .withExhaustedHandler(entry -> failures.record(entry.getId().getValue(), entry.getValue()));
+@RedisStreamListener(stream = "orders", group = "billing", exhaustedHandler = "orderFailures")
+void charge(Map<String, String> order) {
+    // ...
+}
+
+@Bean
+ExhaustedEntryHandler orderFailures(Failures failures) {
+    return entry -> failures.record(entry.getId().getValue(), entry.getValue());
+}
 ```
+
+On a subscription bean use `withExhaustedHandler(...)`.
 
 The entry leaves the pending list when the handler returns. Without a handler an error is logged instead. This library does not delete the entry from the stream in either case, but another group using `ACKNOWLEDGE_AND_DELETE` can.
 
@@ -63,6 +83,20 @@ Reading an entry counts as a delivery even when the instance stops before the li
 | `redis-streams.reclaim.abandoned-after` | `30s` | Idle time after which an entry is taken over |
 | `redis-streams.reclaim.batch-size` | `100` | How many abandoned entries a scan looks up at once |
 | `redis-streams.reclaim.max-deliveries` | `10` | How often an entry is delivered in total |
+
+## Several Redis connections
+
+Subscriptions use the only, or the primary, `RedisConnectionFactory` and `StringRedisTemplate`. For another connection create your own `RedisStreamConsumers` and pass it the subscriptions it should run:
+
+```java
+@Bean
+RedisStreamConsumers reportConsumers(@Qualifier("reports") RedisConnectionFactory factory,
+        @Qualifier("reports") StringRedisTemplate redis, RedisStreamsProperties properties) {
+    return new RedisStreamConsumers(factory, redis, List.of(new RedisStreamSubscription(...)), properties);
+}
+```
+
+Do not declare those subscriptions as beans, or they run on the primary connection too. `@RedisStreamListener` methods always use the primary connection.
 
 ## Known limitations
 

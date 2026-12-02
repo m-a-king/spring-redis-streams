@@ -5,8 +5,8 @@ import org.springframework.data.redis.connection.stream.MapRecord;
 import org.springframework.data.redis.stream.StreamListener;
 
 /**
- * Declares a consumer-group subscription. Registering one as a bean starts reading the stream and taking over entries
- * other consumers abandoned.
+ * Declares a consumer-group subscription. Registering one as a bean, in the application context that has the
+ * auto-configuration, starts reading the stream and taking over entries other consumers abandoned.
  * <p>
  * An entry is acknowledged when the listener returns normally. When it throws, the entry stays pending and is
  * delivered again after {@code redis-streams.reclaim.abandoned-after}, up to {@code redis-streams.reclaim.max-deliveries}

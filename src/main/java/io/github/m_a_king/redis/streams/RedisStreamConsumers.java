@@ -10,6 +10,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -44,7 +45,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 
 	private final RedisConnectionFactory connectionFactory;
 	private final StringRedisTemplate redis;
-	private final List<RedisStreamSubscription> subscriptions;
+	private final Supplier<List<RedisStreamSubscription>> subscriptions;
 	private final ConsumerSettings consumer;
 	private final ReclaimSettings reclaim;
 	private final RedisStreamEntryHandler entryHandler;
@@ -60,9 +61,15 @@ public class RedisStreamConsumers implements SmartLifecycle {
 
 	public RedisStreamConsumers(RedisConnectionFactory connectionFactory, StringRedisTemplate redis,
 			List<RedisStreamSubscription> subscriptions, RedisStreamsProperties properties) {
+		this(connectionFactory, redis, () -> subscriptions, properties);
+	}
+
+	// Looked up on start: annotated methods are only known once every bean exists.
+	RedisStreamConsumers(RedisConnectionFactory connectionFactory, StringRedisTemplate redis,
+			Supplier<List<RedisStreamSubscription>> subscriptions, RedisStreamsProperties properties) {
 		this.connectionFactory = connectionFactory;
 		this.redis = redis;
-		this.subscriptions = List.copyOf(subscriptions);
+		this.subscriptions = subscriptions;
 		this.consumer = properties.consumer();
 		this.reclaim = properties.reclaim();
 		this.entryHandler = new RedisStreamEntryHandler(redis);
@@ -71,7 +78,8 @@ public class RedisStreamConsumers implements SmartLifecycle {
 
 	@Override
 	public synchronized void start() {
-		if (running != null) {
+		var subscriptions = List.copyOf(this.subscriptions.get());
+		if (running != null || subscriptions.isEmpty()) {
 			return;
 		}
 		var readers = new SimpleAsyncTaskExecutor("redis-stream-consumer-");
@@ -85,12 +93,12 @@ public class RedisStreamConsumers implements SmartLifecycle {
 		subscriptions.forEach(subscription -> register(container, subscription));
 		container.start();
 
-		var workers = Executors.newFixedThreadPool(Math.max(subscriptions.size(), 1),
+		var workers = Executors.newFixedThreadPool(subscriptions.size(),
 				new CustomizableThreadFactory("redis-stream-reclaim-"));
 		var schedule = Executors.newSingleThreadScheduledExecutor(
 				new CustomizableThreadFactory("redis-stream-reclaim-schedule-"));
 		var interval = reclaim.interval().toMillis();
-		schedule.scheduleWithFixedDelay(() -> requestReclaim(workers), interval, interval, TimeUnit.MILLISECONDS);
+		schedule.scheduleWithFixedDelay(() -> requestReclaim(subscriptions, workers), interval, interval, TimeUnit.MILLISECONDS);
 		running = new Running(container, readers, schedule, workers);
 	}
 
@@ -169,7 +177,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 
 	// A stream still being scanned skips its turn, so a slow stream neither overlaps itself nor holds a second worker
 	// that another stream needs.
-	private void requestReclaim(ExecutorService workers) {
+	private void requestReclaim(List<RedisStreamSubscription> subscriptions, ExecutorService workers) {
 		for (var subscription : subscriptions) {
 			if (!reclaiming.add(subscription)) {
 				continue;
