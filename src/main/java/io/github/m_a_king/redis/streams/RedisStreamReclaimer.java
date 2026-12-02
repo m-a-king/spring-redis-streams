@@ -13,7 +13,8 @@ import org.springframework.data.redis.connection.stream.RecordId;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
 /**
- * Takes over pending entries whose consumer stopped acknowledging them and hands them to the subscription's listener.
+ * Takes over pending entries whose consumer stopped acknowledging them and hands them to the subscription's listener,
+ * or gives up on those delivered too often.
  */
 class RedisStreamReclaimer {
 
@@ -22,11 +23,14 @@ class RedisStreamReclaimer {
 	private final StringRedisTemplate redis;
 	private final RedisStreamEntryHandler entryHandler;
 	private final long batchSize;
+	private final long maxDeliveries;
 
-	RedisStreamReclaimer(StringRedisTemplate redis, RedisStreamEntryHandler entryHandler, long batchSize) {
+	RedisStreamReclaimer(StringRedisTemplate redis, RedisStreamEntryHandler entryHandler, long batchSize,
+			long maxDeliveries) {
 		this.redis = redis;
 		this.entryHandler = entryHandler;
 		this.batchSize = batchSize;
+		this.maxDeliveries = maxDeliveries;
 	}
 
 	void reclaim(RedisStreamSubscription subscription, Duration abandonedAfter, BooleanSupplier stopped) {
@@ -59,13 +63,18 @@ class RedisStreamReclaimer {
 	private void takeOver(RedisStreamSubscription subscription, PendingMessage pending, Duration abandonedAfter) {
 		redis.<String, String> opsForStream()
 				.claim(subscription.stream(), subscription.group(), subscription.consumer(), abandonedAfter, pending.getId())
-				.forEach(entry -> handle(subscription, entry));
+				.forEach(entry -> handle(subscription, entry, pending.getTotalDeliveryCount()));
 	}
 
 	// One failing entry must not keep the others from being handled; it stays pending for the next scan.
-	private void handle(RedisStreamSubscription subscription, MapRecord<String, String, String> entry) {
+	private void handle(RedisStreamSubscription subscription, MapRecord<String, String, String> entry, long deliveries) {
 		try {
-			entryHandler.handle(subscription, entry);
+			if (deliveries < maxDeliveries) {
+				entryHandler.handle(subscription, entry);
+			}
+			else {
+				entryHandler.giveUp(subscription, entry, deliveries);
+			}
 		}
 		catch (RuntimeException e) {
 			log.warn("Could not handle taken-over entry {} of stream {}", entry.getId(), subscription.stream(), e);

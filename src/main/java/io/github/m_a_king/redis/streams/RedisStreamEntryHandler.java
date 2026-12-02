@@ -1,5 +1,7 @@
 package io.github.m_a_king.redis.streams;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.connection.RedisStreamCommands.StreamDeletionPolicy;
 import org.springframework.data.redis.connection.RedisStreamCommands.XDelOptions;
 import org.springframework.data.redis.connection.stream.MapRecord;
@@ -9,6 +11,8 @@ import org.springframework.data.redis.core.StringRedisTemplate;
  * Hands an entry to its listener and acknowledges it, the same way for new and taken-over entries.
  */
 class RedisStreamEntryHandler {
+
+	private static final Logger log = LoggerFactory.getLogger(RedisStreamEntryHandler.class);
 
 	private static final XDelOptions ONCE_ACKNOWLEDGED_BY_ALL_GROUPS = XDelOptions
 			.deletionPolicy(StreamDeletionPolicy.removeAcknowledged());
@@ -39,6 +43,20 @@ class RedisStreamEntryHandler {
 		}
 	}
 
+	// Acknowledged but not deleted, whatever the mode: the stream may hold the only copy, and a handler that wants the
+	// entry gone can delete it.
+	void giveUp(RedisStreamSubscription subscription, MapRecord<String, String, String> entry, long deliveries) {
+		var handler = subscription.exhaustedHandler();
+		if (handler == null) {
+			log.error("Giving up on entry {} of stream {} for group {} after {} deliveries", entry.getId(),
+					subscription.stream(), subscription.group(), deliveries);
+		}
+		else {
+			call(() -> handler.handle(entry));
+		}
+		redis.opsForStream().acknowledge(subscription.group(), entry);
+	}
+
 	private void acknowledge(RedisStreamSubscription subscription, MapRecord<String, String, String> entry) {
 		switch (subscription.acknowledgeMode()) {
 			case ACKNOWLEDGE -> redis.opsForStream().acknowledge(subscription.group(), entry);
@@ -51,9 +69,9 @@ class RedisStreamEntryHandler {
 
 	// Anything but a RuntimeException ends the read loop of the container for good: an Error, or a checked exception
 	// a Kotlin listener throws without declaring it.
-	private static void call(Runnable listener) {
+	private static void call(Runnable code) {
 		try {
-			listener.run();
+			code.run();
 		}
 		catch (RuntimeException e) {
 			throw e;

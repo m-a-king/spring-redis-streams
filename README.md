@@ -23,6 +23,7 @@ The arguments are the stream, the consumer group, this instance's consumer name 
 - **Acknowledgement after handling.** An entry is acknowledged when your listener returns and stays pending when it throws.
 - **Reading that survives errors.** An exception does not end the subscription, and a deleted stream or group is created again.
 - **Take-over of abandoned entries.** Entries another consumer read but did not acknowledge in time are handed to your listener.
+- **A delivery limit.** An entry that keeps failing is given up on instead of being retried forever.
 - **Graceful shutdown.** Entries being handled can finish before the Redis connection closes.
 
 The same entry can arrive more than once, so the listener must tolerate duplicates. It can even arrive concurrently if it is not finished within `abandoned-after` of being read, which includes waiting for the entries read together with it.
@@ -37,6 +38,19 @@ The same entry can arrive more than once, so the listener must tolerate duplicat
 | `ACKNOWLEDGE_AND_DELETE` | Acknowledged, and deleted if no other group still has to acknowledge it. Use it in every group of the stream. Needs Redis 8.2 |
 | `MANUAL` | Nothing, your listener acknowledges |
 
+### Entries that keep failing
+
+After `redis-streams.reclaim.max-deliveries` deliveries an entry no longer goes to the listener. What happens then is up to you:
+
+```java
+new RedisStreamSubscription("orders", "billing", consumer, listener)
+        .withExhaustedHandler(entry -> failures.record(entry.getId().getValue(), entry.getValue()));
+```
+
+The entry leaves the pending list when the handler returns. Without a handler an error is logged instead. This library does not delete the entry from the stream in either case, but another group using `ACKNOWLEDGE_AND_DELETE` can.
+
+Reading an entry counts as a delivery even when the instance stops before the listener runs, so keep the limit well above 1.
+
 ## Configuration
 
 | Property | Default | Meaning |
@@ -48,10 +62,10 @@ The same entry can arrive more than once, so the listener must tolerate duplicat
 | `redis-streams.reclaim.interval` | `30s` | Pause between scans for abandoned entries |
 | `redis-streams.reclaim.abandoned-after` | `30s` | Idle time after which an entry is taken over |
 | `redis-streams.reclaim.batch-size` | `100` | How many abandoned entries a scan looks up at once |
+| `redis-streams.reclaim.max-deliveries` | `10` | How often an entry is delivered in total |
 
 ## Known limitations
 
-- An entry whose listener always fails is retried without a limit.
 - Consumer names of stopped instances are not removed from the group.
 
 ## Compatibility

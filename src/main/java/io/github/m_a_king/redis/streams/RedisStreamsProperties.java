@@ -26,8 +26,11 @@ public record RedisStreamsProperties(@DefaultValue ConsumerSettings consumer, @D
 	 * @param interval pause between scans for abandoned entries
 	 * @param abandonedAfter idle time after which a pending entry is taken over
 	 * @param batchSize how many abandoned entries a scan looks up at once; it goes on until it saw all of them
+	 * @param maxDeliveries how often an entry is delivered in total, the first read included. Instances scanning at the
+	 * same moment can exceed it slightly. Reading counts as a delivery
+	 * even when the instance stops before its listener runs, so a very low value gives up on entries that were never tried
 	 */
 	public record ReclaimSettings(@DefaultValue("30s") Duration interval, @DefaultValue("30s") Duration abandonedAfter,
-			@DefaultValue("100") long batchSize) {
+			@DefaultValue("100") long batchSize, @DefaultValue("10") long maxDeliveries) {
 	}
 }

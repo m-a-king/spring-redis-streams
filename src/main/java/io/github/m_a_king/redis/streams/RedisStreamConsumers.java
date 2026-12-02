@@ -66,7 +66,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 		this.consumer = properties.consumer();
 		this.reclaim = properties.reclaim();
 		this.entryHandler = new RedisStreamEntryHandler(redis);
-		this.reclaimer = new RedisStreamReclaimer(redis, entryHandler, reclaim.batchSize());
+		this.reclaimer = new RedisStreamReclaimer(redis, entryHandler, reclaim.batchSize(), reclaim.maxDeliveries());
 	}
 
 	@Override
