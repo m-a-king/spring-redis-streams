@@ -1,0 +1,23 @@
+package io.github.m_a_king.redis.streams;
+
+import java.time.Duration;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
+
+/**
+ * @param consumer reading of subscribed streams
+ */
+@ConfigurationProperties("redis-streams")
+public record RedisStreamsProperties(@DefaultValue ConsumerSettings consumer) {
+
+	/**
+	 * @param pollTimeout how long one read blocks; keep it below the Redis command timeout or every idle read fails
+	 * @param batchSize most entries one read returns; shutdown waits for the whole batch, so keep it small
+	 * @param retryDelay pause after a failed read or a listener exception before reading again
+	 * @param stopTimeout how long shutdown waits for entries already being handled
+	 */
+	public record ConsumerSettings(@DefaultValue("1s") Duration pollTimeout, @DefaultValue("10") int batchSize,
+			@DefaultValue("1s") Duration retryDelay, @DefaultValue("10s") Duration stopTimeout) {
+	}
+}
