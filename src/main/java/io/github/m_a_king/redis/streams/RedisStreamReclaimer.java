@@ -19,10 +19,12 @@ class RedisStreamReclaimer {
 	private static final Logger log = LoggerFactory.getLogger(RedisStreamReclaimer.class);
 
 	private final StringRedisTemplate redis;
+	private final RedisStreamEntryHandler entryHandler;
 	private final long batchSize;
 
-	RedisStreamReclaimer(StringRedisTemplate redis, long batchSize) {
+	RedisStreamReclaimer(StringRedisTemplate redis, RedisStreamEntryHandler entryHandler, long batchSize) {
 		this.redis = redis;
+		this.entryHandler = entryHandler;
 		this.batchSize = batchSize;
 	}
 
@@ -43,7 +45,7 @@ class RedisStreamReclaimer {
 	// One failing entry must not keep the rest of the batch from being handled; it stays pending for the next scan.
 	private void handle(RedisStreamSubscription subscription, MapRecord<String, String, String> entry) {
 		try {
-			subscription.listener().onMessage(entry);
+			entryHandler.handle(subscription, entry);
 		}
 		catch (Exception e) {
 			log.warn("Could not handle taken-over entry {} of stream {}", entry.getId(), subscription.stream(), e);

@@ -76,6 +76,30 @@ class RedisStreamConsumersTest {
 	}
 
 	@Test
+	void keepsReadingAfterTheListenerThrowsAnError() throws Exception {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		var calls = new AtomicInteger();
+		BlockingQueue<String> received = new LinkedBlockingQueue<>();
+		var consumers = new RedisStreamConsumers(factory, redis,
+				List.of(new RedisStreamSubscription(stream, "g", "c1", entry -> {
+					if (calls.getAndIncrement() == 0) {
+						throw new NoClassDefFoundError("first entry fails");
+					}
+					received.add(entry.getValue().get("n"));
+				})), FAST);
+
+		consumers.start();
+		add(redis, stream, "n", "1");
+		add(redis, stream, "n", "2");
+
+		assertThat(received.poll(5, TimeUnit.SECONDS)).isEqualTo("2");
+		consumers.stop();
+		factory.destroy();
+	}
+
+	@Test
 	void takesOverAnEntryAnotherConsumerReadButNeverAcknowledged() throws Exception {
 		var factory = RedisContainer.connectionFactory();
 		var redis = RedisContainer.template(factory);

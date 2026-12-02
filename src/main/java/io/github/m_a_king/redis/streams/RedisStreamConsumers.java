@@ -46,6 +46,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 	private final List<RedisStreamSubscription> subscriptions;
 	private final ConsumerSettings consumer;
 	private final ReclaimSettings reclaim;
+	private final RedisStreamEntryHandler entryHandler;
 	private final RedisStreamReclaimer reclaimer;
 	private final Set<RedisStreamSubscription> reclaiming = ConcurrentHashMap.newKeySet();
 
@@ -63,7 +64,8 @@ public class RedisStreamConsumers implements SmartLifecycle {
 		this.subscriptions = List.copyOf(subscriptions);
 		this.consumer = properties.consumer();
 		this.reclaim = properties.reclaim();
-		this.reclaimer = new RedisStreamReclaimer(redis, reclaim.batchSize());
+		this.entryHandler = new RedisStreamEntryHandler();
+		this.reclaimer = new RedisStreamReclaimer(redis, entryHandler, reclaim.batchSize());
 	}
 
 	@Override
@@ -127,7 +129,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 				.autoAcknowledge(false)
 				.cancelOnError(e -> false)
 				.errorHandler(e -> recover(subscription, e))
-				.build(), subscription.listener());
+				.build(), entry -> entryHandler.handle(subscription, entry));
 	}
 
 	// The read loop retries at once, so an error that repeats immediately (the stream and its group deleted, a wrong
