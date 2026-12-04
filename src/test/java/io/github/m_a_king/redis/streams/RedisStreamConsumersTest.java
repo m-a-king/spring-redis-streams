@@ -17,9 +17,12 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.data.domain.Range;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceClientConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.connection.stream.Consumer;
 import org.springframework.data.redis.connection.stream.MapRecord;
@@ -484,6 +487,54 @@ class RedisStreamConsumersTest {
 	}
 
 	@Test
+	void removesItsConsumerOnStopUnlessEntriesArePending() throws Exception {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		var failed = new CountDownLatch(1);
+		BlockingQueue<MapRecord<String, String, String>> received = new LinkedBlockingQueue<>();
+		var consumers = new RedisStreamConsumers(redis,
+				List.of(new RedisStreamSubscription(stream, "succeeds", "c1", received::add),
+						new RedisStreamSubscription(stream, "fails", "c1", entry -> {
+							failed.countDown();
+							throw new IllegalStateException("always fails");
+						})), FAST);
+
+		consumers.start();
+		add(redis, stream, "n", "1");
+		assertThat(received.poll(5, TimeUnit.SECONDS)).isNotNull();
+		assertThat(failed.await(5, TimeUnit.SECONDS)).isTrue();
+		consumers.stop();
+
+		assertThat(consumerNames(redis, stream, "succeeds")).isEmpty();
+		assertThat(consumerNames(redis, stream, "fails")).containsExactly("c1");
+		assertThat(pending(redis, stream, "fails")).isEqualTo(1);
+		factory.destroy();
+	}
+
+	@Test
+	void removesOnlyIdleConsumersWithoutPendingEntries() throws Exception {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		var subscription = new RedisStreamSubscription(stream, "g", "c1", entry -> {});
+		redis.opsForStream().createGroup(stream, ReadOffset.from("0"), "g");
+		add(redis, stream, "n", "1");
+		readAsGoneConsumer(redis, stream);
+		redis.<String, String> opsForStream().read(Consumer.from("g", "unused"),
+				StreamOffset.create(stream, ReadOffset.lastConsumed()));
+		Thread.sleep(300);
+		redis.<String, String> opsForStream().read(Consumer.from("g", "active"),
+				StreamOffset.create(stream, ReadOffset.lastConsumed()));
+
+		new UnusedConsumers(redis).removeIdle(subscription, Duration.ofMillis(250));
+
+		assertThat(consumerNames(redis, stream, "g")).containsExactlyInAnyOrder("gone", "active");
+		assertThat(pending(redis, stream, "g")).isEqualTo(1);
+		factory.destroy();
+	}
+
+	@Test
 	void keepsReadingAfterAListenerLeftTheThreadInterrupted() throws Exception {
 		var factory = RedisContainer.connectionFactory();
 		var redis = RedisContainer.template(factory);
@@ -635,7 +686,36 @@ class RedisStreamConsumersTest {
 		assertThat(stopTook).isLessThan(Duration.ofMillis(900));
 		assertThat(handled).containsExactly("1");
 		assertThat(pending(redis, stream, "g")).isEqualTo(2);
+		assertThat(consumerNames(redis, stream, "g")).containsExactly("c1");
 		factory.destroy();
+	}
+
+	@Test
+	void doesNotHoldUpTheShutdownWhenRedisDoesNotAnswer() {
+		try (var redisServer = new GenericContainer<>("redis:8.10-alpine").withExposedPorts(6379)) {
+			redisServer.start();
+			var factory = new LettuceConnectionFactory(
+					new RedisStandaloneConfiguration(redisServer.getHost(), redisServer.getMappedPort(6379)),
+					LettuceClientConfiguration.builder().commandTimeout(Duration.ofSeconds(2)).build());
+			factory.afterPropertiesSet();
+			factory.start();
+			var subscriptions = Stream.of("s1", "s2", "s3", "s4")
+					.map(stream -> new RedisStreamSubscription(stream, "g", "c1", entry -> {}))
+					.toList();
+			var consumers = new RedisStreamConsumers(RedisContainer.template(factory), subscriptions, FAST);
+			consumers.start();
+			// Paused rather than stopped: no answer at all, instead of a connection that may be refused at once.
+			var docker = redisServer.getDockerClient();
+			docker.pauseContainerCmd(redisServer.getContainerId()).exec();
+
+			var before = System.nanoTime();
+			consumers.stop();
+			var stopTook = Duration.ofNanos(System.nanoTime() - before);
+			docker.unpauseContainerCmd(redisServer.getContainerId()).exec();
+
+			assertThat(stopTook).isLessThan(Duration.ofSeconds(5));
+			factory.destroy();
+		}
 	}
 
 	record CountingListener(List<String> calls) implements StreamListener<String, MapRecord<String, String, String>> {
@@ -799,6 +879,10 @@ class RedisStreamConsumersTest {
 		assertThat(readGroupCalls(redis) - before).isBetween(1L, 6L);
 		consumers.stop();
 		factory.destroy();
+	}
+
+	private static List<String> consumerNames(StringRedisTemplate redis, String stream, String group) {
+		return redis.opsForStream().consumers(stream, group).stream().map(consumer -> consumer.consumerName()).toList();
 	}
 
 	private static void sleep(long millis) {

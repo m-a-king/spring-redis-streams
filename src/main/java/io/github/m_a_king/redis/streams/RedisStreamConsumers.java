@@ -31,6 +31,9 @@ public class RedisStreamConsumers implements SmartLifecycle {
 
 	private static final Logger log = LoggerFactory.getLogger(RedisStreamConsumers.class);
 
+	private static final Duration UNUSED_AFTER = Duration.ofHours(1);
+	private static final Duration REMOVAL_TIMEOUT = Duration.ofSeconds(1);
+
 	private final StringRedisTemplate redis;
 	private final Supplier<List<RedisStreamSubscription>> subscriptions;
 	private final ConsumerSettings consumer;
@@ -38,11 +41,12 @@ public class RedisStreamConsumers implements SmartLifecycle {
 	private final RedisStreamEntryHandler entryHandler;
 	private final RedisStreamReader reader;
 	private final RedisStreamReclaimer reclaimer;
+	private final UnusedConsumers unusedConsumers;
 
 	private volatile @Nullable Running running;
 
 	// Executors cannot be reopened once closed, so every start builds its own set.
-	private record Running(ExecutorService readers, ExecutorService reclaimWorkers,
+	private record Running(List<ActiveSubscription> active, ExecutorService readers, ExecutorService reclaimWorkers,
 			ScheduledExecutorService reclaimSchedule, ScheduledExecutorService renewals, AtomicBoolean cancelled) {
 	}
 
@@ -61,6 +65,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 		this.entryHandler = new RedisStreamEntryHandler(redis);
 		this.reader = new RedisStreamReader(redis, entryHandler, consumer);
 		this.reclaimer = new RedisStreamReclaimer(redis, entryHandler, reclaim.batchSize(), reclaim.maxDeliveries());
+		this.unusedConsumers = new UnusedConsumers(redis);
 	}
 
 	@Override
@@ -72,6 +77,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 		active.forEach(each -> {
 			reader.createGroupIfAbsent(each.subscription());
 			entryHandler.verifySupported(each.subscription());
+			unusedConsumers.removeIdle(each.subscription(), UNUSED_AFTER);
 		});
 
 		var cancelled = new AtomicBoolean();
@@ -83,7 +89,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 		// Three chances within the time after which another instance takes over.
 		var renewals = schedule("redis-stream-renew-", reclaim.abandonedAfter().dividedBy(3),
 				() -> active.forEach(each -> each.renew(redis)));
-		running = new Running(readers, workers, schedule, renewals, cancelled);
+		running = new Running(active, readers, workers, schedule, renewals, cancelled);
 	}
 
 	@Override
@@ -108,6 +114,9 @@ public class RedisStreamConsumers implements SmartLifecycle {
 		current.readers().shutdownNow();
 		current.reclaimWorkers().shutdownNow();
 		current.renewals().shutdownNow();
+		if (current.readers().isTerminated() && current.reclaimWorkers().isTerminated()) {
+			removeConsumers(current.active());
+		}
 	}
 
 	@Override
@@ -153,6 +162,21 @@ public class RedisStreamConsumers implements SmartLifecycle {
 		}
 		finally {
 			active.finishScan();
+		}
+	}
+
+	// On a thread of its own, because with Redis gone every removal would wait for the command timeout and hold up the
+	// shutdown.
+	private void removeConsumers(List<ActiveSubscription> active) {
+		var removal = new Thread(() -> active.forEach(each -> unusedConsumers.removeOwn(each.subscription())),
+				"redis-stream-cleanup");
+		removal.setDaemon(true);
+		removal.start();
+		try {
+			removal.join(REMOVAL_TIMEOUT.toMillis());
+		}
+		catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
 		}
 	}
 }

@@ -36,6 +36,7 @@ You get:
 - **Take-over of abandoned entries.** Entries another consumer read but did not acknowledge in time are handed to your listener.
 - **A delivery limit.** An entry that keeps failing is given up on instead of being retried forever.
 - **Graceful shutdown.** Entries being handled can finish before the Redis connection closes.
+- **No leftover consumers.** An instance removes its name from the group when it stops, and on start the names of instances that died over an hour ago. A name that still holds pending entries is kept.
 
 The same entry can arrive more than once, so the listener must tolerate duplicates. That happens when an instance stopped right before acknowledging it, and even concurrently when an instance was paused or cut off from Redis for longer than `abandoned-after`.
 
@@ -99,10 +100,6 @@ RedisStreamConsumers reportConsumers(@Qualifier("reports") StringRedisTemplate r
 ```
 
 Do not declare those subscriptions as beans, or they run on the primary connection too. `@RedisStreamListener` methods always use the primary connection.
-
-## Known limitations
-
-- Consumer names of stopped instances are not removed from the group.
 
 ## Compatibility
 
