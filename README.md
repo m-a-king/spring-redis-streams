@@ -105,3 +105,7 @@ Do not declare those subscriptions as beans, or they run on the primary connecti
 ## Compatibility
 
 Java 17 or later. Tested with Spring Boot 4.2 and 4.1 against Redis 8.10.
+
+## License
+
+[Apache License 2.0](LICENSE)
