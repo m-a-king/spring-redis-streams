@@ -4,7 +4,23 @@ Consumer-group subscriptions to Redis Streams for Spring Boot, built on Spring D
 
 This library only consumes. To send Spring Modulith events to Redis Streams, see [spring-modulith-events-redis](https://github.com/m-a-king/spring-modulith-events-redis). Neither needs the other.
 
-> Work in progress and not published to Maven Central yet.
+> Early version. The API can still change, and it is not on Maven Central yet.
+
+## Installation
+
+Available from [JitPack](https://jitpack.io/#m-a-king/spring-redis-streams):
+
+```kotlin
+repositories {
+    maven("https://jitpack.io") {
+        content { includeGroup("com.github.m-a-king") }
+    }
+}
+
+dependencies {
+    implementation("com.github.m-a-king:spring-redis-streams:v0.1.0")
+}
+```
 
 ## Usage
 
