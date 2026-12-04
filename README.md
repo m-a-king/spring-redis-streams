@@ -37,7 +37,9 @@ You get:
 - **A delivery limit.** An entry that keeps failing is given up on instead of being retried forever.
 - **Graceful shutdown.** Entries being handled can finish before the Redis connection closes.
 
-The same entry can arrive more than once, so the listener must tolerate duplicates. It can even arrive concurrently if it is not finished within `abandoned-after` of being read, which includes waiting for the entries read together with it.
+The same entry can arrive more than once, so the listener must tolerate duplicates. That happens when an instance stopped right before acknowledging it, and even concurrently when an instance was paused or cut off from Redis for longer than `abandoned-after`.
+
+Other than that, an entry is not taken over while the instance that read it still works on it, or on an entry read together with it, however long that takes. Give a listener that can hang a timeout of its own, or everything read with that entry waits until the instance stops.
 
 ### Acknowledgement
 
@@ -80,7 +82,7 @@ Reading an entry counts as a delivery even when the instance stops before the li
 | `redis-streams.consumer.retry-delay` | `1s` | Pause after a failed read or a listener exception |
 | `redis-streams.consumer.stop-timeout` | `10s` | How long shutdown waits for entries being handled |
 | `redis-streams.reclaim.interval` | `30s` | Pause between scans for abandoned entries |
-| `redis-streams.reclaim.abandoned-after` | `30s` | Idle time after which an entry is taken over |
+| `redis-streams.reclaim.abandoned-after` | `30s` | How long after an instance stopped working on an entry another delivery is due |
 | `redis-streams.reclaim.batch-size` | `100` | How many abandoned entries a scan looks up at once |
 | `redis-streams.reclaim.max-deliveries` | `10` | How often an entry is delivered in total |
 

@@ -31,6 +31,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 
 	private static final Logger log = LoggerFactory.getLogger(RedisStreamConsumers.class);
 
+	private final StringRedisTemplate redis;
 	private final Supplier<List<RedisStreamSubscription>> subscriptions;
 	private final ConsumerSettings consumer;
 	private final ReclaimSettings reclaim;
@@ -42,7 +43,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 
 	// Executors cannot be reopened once closed, so every start builds its own set.
 	private record Running(ExecutorService readers, ExecutorService reclaimWorkers,
-			ScheduledExecutorService reclaimSchedule, AtomicBoolean cancelled) {
+			ScheduledExecutorService reclaimSchedule, ScheduledExecutorService renewals, AtomicBoolean cancelled) {
 	}
 
 	public RedisStreamConsumers(StringRedisTemplate redis, List<RedisStreamSubscription> subscriptions,
@@ -53,6 +54,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 	// Looked up on start: annotated methods are only known once every bean exists.
 	RedisStreamConsumers(StringRedisTemplate redis, Supplier<List<RedisStreamSubscription>> subscriptions,
 			RedisStreamsProperties properties) {
+		this.redis = redis;
 		this.subscriptions = subscriptions;
 		this.consumer = properties.consumer();
 		this.reclaim = properties.reclaim();
@@ -78,7 +80,10 @@ public class RedisStreamConsumers implements SmartLifecycle {
 
 		var workers = Executors.newFixedThreadPool(active.size(), new CustomizableThreadFactory("redis-stream-reclaim-"));
 		var schedule = schedule("redis-stream-reclaim-schedule-", reclaim.interval(), () -> requestReclaim(active, workers));
-		running = new Running(readers, workers, schedule, cancelled);
+		// Three chances within the time after which another instance takes over.
+		var renewals = schedule("redis-stream-renew-", reclaim.abandonedAfter().dividedBy(3),
+				() -> active.forEach(each -> each.renew(redis)));
+		running = new Running(readers, workers, schedule, renewals, cancelled);
 	}
 
 	@Override
@@ -102,6 +107,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 		current.cancelled().set(true);
 		current.readers().shutdownNow();
 		current.reclaimWorkers().shutdownNow();
+		current.renewals().shutdownNow();
 	}
 
 	@Override

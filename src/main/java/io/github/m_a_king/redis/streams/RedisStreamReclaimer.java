@@ -63,6 +63,9 @@ class RedisStreamReclaimer {
 	// claimed together would be counted as delivered, or taken by another instance, while still waiting for their turn.
 	private void takeOver(ActiveSubscription active, PendingMessage pending, Duration abandonedAfter) {
 		var subscription = active.subscription();
+		if (active.isUnfinished(pending.getId())) {
+			return;
+		}
 		redis.<String, String> opsForStream()
 				.claim(subscription.stream(), subscription.group(), subscription.consumer(), abandonedAfter, pending.getId())
 				.forEach(entry -> handle(active, entry, pending.getTotalDeliveryCount()));
@@ -70,6 +73,7 @@ class RedisStreamReclaimer {
 
 	// One failing entry must not keep the others from being handled; it stays pending for the next scan.
 	private void handle(ActiveSubscription active, MapRecord<String, String, String> entry, long deliveries) {
+		active.begin(List.of(entry.getId()));
 		try {
 			if (deliveries < maxDeliveries) {
 				entryHandler.handle(active.subscription(), entry);
@@ -80,6 +84,9 @@ class RedisStreamReclaimer {
 		}
 		catch (Throwable e) {
 			log.warn("Could not handle taken-over entry {} of stream {}", entry.getId(), entry.getStream(), e);
+		}
+		finally {
+			active.finish(List.of(entry.getId()));
 		}
 	}
 }

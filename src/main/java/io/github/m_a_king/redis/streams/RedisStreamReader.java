@@ -66,11 +66,20 @@ class RedisStreamReader {
 	}
 
 	private void handle(ActiveSubscription active, List<MapRecord<String, String, String>> batch, BooleanSupplier cancelled) {
-		for (var entry : batch) {
-			if (cancelled.getAsBoolean()) {
-				return;
+		var ids = batch.stream().map(MapRecord::getId).toList();
+		active.begin(ids);
+		try {
+			for (var entry : batch) {
+				if (cancelled.getAsBoolean()) {
+					return;
+				}
+				if (active.isUnfinished(entry.getId())) {
+					handle(active, entry);
+				}
 			}
-			handle(active.subscription(), entry);
+		}
+		finally {
+			active.finish(ids);
 		}
 	}
 
@@ -82,13 +91,20 @@ class RedisStreamReader {
 		return entries == null ? List.of() : entries;
 	}
 
-	private void handle(RedisStreamSubscription subscription, MapRecord<String, String, String> entry) {
+	private void handle(ActiveSubscription active, MapRecord<String, String, String> entry) {
+		var failed = false;
 		try {
-			entryHandler.handle(subscription, entry);
+			entryHandler.handle(active.subscription(), entry);
 		}
 		catch (Throwable e) {
+			failed = true;
 			log.error("Could not handle entry {} of stream {}; it stays pending and is delivered again", entry.getId(),
 					entry.getStream(), e);
+		}
+		finally {
+			active.finish(List.of(entry.getId()));
+		}
+		if (failed) {
 			pause(settings.retryDelay());
 		}
 	}

@@ -28,6 +28,7 @@ import org.springframework.data.redis.connection.stream.StreamOffset;
 import org.springframework.data.redis.connection.stream.StreamRecords;
 import org.springframework.data.redis.core.StreamOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.serializer.StringRedisSerializer;
 import org.springframework.data.redis.stream.StreamListener;
 import org.testcontainers.containers.GenericContainer;
 
@@ -398,6 +399,67 @@ class RedisStreamConsumersTest {
 	}
 
 	@Test
+	void leavesEntriesAnInstanceStillWorksOnOrWaitsForToThatInstance() throws Exception {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		BlockingQueue<String> handled = new LinkedBlockingQueue<>();
+		var exhausted = new AtomicInteger();
+		StreamListener<String, MapRecord<String, String, String>> slow = entry -> {
+			handled.add(entry.getValue().get("n"));
+			sleep(700);
+		};
+		var properties = new RedisStreamsProperties(READ_FAST,
+				new RedisStreamsProperties.ReclaimSettings(Duration.ofMillis(50), Duration.ofMillis(300), 100, 2));
+		var first = new RedisStreamConsumers(redis,
+				List.of(new RedisStreamSubscription(stream, "g", "c1", slow)
+						.withExhaustedHandler(entry -> exhausted.incrementAndGet())), properties);
+		var second = new RedisStreamConsumers(redis,
+				List.of(new RedisStreamSubscription(stream, "g", "c2", slow)
+						.withExhaustedHandler(entry -> exhausted.incrementAndGet())), properties);
+		for (int i = 1; i <= 3; i++) {
+			add(redis, stream, "n", String.valueOf(i));
+		}
+
+		first.start();
+		assertThat(handled.poll(5, TimeUnit.SECONDS)).isEqualTo("1");
+		second.start();
+		Thread.sleep(2500);
+		first.stop();
+		second.stop();
+
+		assertThat(handled).containsExactly("2", "3");
+		assertThat(exhausted).hasValue(0);
+		assertThat(pending(redis, stream, "g")).isZero();
+		factory.destroy();
+	}
+
+	@Test
+	void doesNotCountRenewingAnEntryAsADelivery() throws Exception {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		var called = new CountDownLatch(1);
+		var properties = new RedisStreamsProperties(READ_FAST,
+				new RedisStreamsProperties.ReclaimSettings(Duration.ofHours(1), Duration.ofMillis(300), 100, 10));
+		var consumers = new RedisStreamConsumers(redis, List.of(new RedisStreamSubscription(stream, "g", "c1", entry -> {
+			called.countDown();
+			sleep(1500);
+		})), properties);
+
+		consumers.start();
+		add(redis, stream, "n", "1");
+		assertThat(called.await(5, TimeUnit.SECONDS)).isTrue();
+		Thread.sleep(1000);
+		var entry = redis.opsForStream().pending(stream, "g", Range.unbounded(), 1).get(0);
+		consumers.stop();
+
+		assertThat(entry.getTotalDeliveryCount()).isEqualTo(1);
+		assertThat(entry.getElapsedTimeSinceLastDelivery()).isLessThan(Duration.ofMillis(400));
+		factory.destroy();
+	}
+
+	@Test
 	void deliversAFailedEntryAgainAlthoughTheInstanceIsAlive() throws Exception {
 		var factory = RedisContainer.connectionFactory();
 		var redis = RedisContainer.template(factory);
@@ -608,6 +670,90 @@ class RedisStreamConsumersTest {
 
 		assertThat(calls).containsExactly("1", "1");
 		assertThat(pending(redis, stream, "g")).isZero();
+		factory.destroy();
+	}
+
+	@Test
+	void renewsUnderTheKeyTheTemplateWritesTo() throws Exception {
+		var factory = RedisContainer.connectionFactory();
+		var redis = new StringRedisTemplate(factory);
+		redis.setKeySerializer(new StringRedisSerializer() {
+
+			@Override
+			public byte[] serialize(String key) {
+				return super.serialize("prefix:" + key);
+			}
+		});
+		var stream = "s-" + UUID.randomUUID();
+		var subscription = new RedisStreamSubscription(stream, "g", "gone", entry -> {});
+		redis.opsForStream().createGroup(stream, ReadOffset.from("0"), "g");
+		add(redis, stream, "n", "1");
+		var entry = redis.<String, String> opsForStream()
+				.read(Consumer.from("g", "gone"), StreamOffset.create(stream, ReadOffset.lastConsumed())).get(0);
+		var active = new ActiveSubscription(subscription);
+		active.begin(List.of(entry.getId()));
+		Thread.sleep(500);
+
+		active.renew(redis);
+
+		assertThat(active.isUnfinished(entry.getId())).isTrue();
+		assertThat(redis.opsForStream().pending(stream, "g", Range.unbounded(), 1).get(0).getElapsedTimeSinceLastDelivery())
+				.isLessThan(Duration.ofMillis(400));
+		factory.destroy();
+	}
+
+	@Test
+	void handlesAWaitingEntryThatWasTrimmedFromTheStream() throws Exception {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		var handled = new CopyOnWriteArrayList<String>();
+		var started = new CountDownLatch(1);
+		var properties = new RedisStreamsProperties(READ_FAST,
+				new RedisStreamsProperties.ReclaimSettings(Duration.ofHours(1), Duration.ofMillis(300), 100, 10));
+		for (int i = 1; i <= 3; i++) {
+			add(redis, stream, "n", String.valueOf(i));
+		}
+		var consumers = new RedisStreamConsumers(redis, List.of(new RedisStreamSubscription(stream, "g", "c1", entry -> {
+			handled.add(entry.getValue().get("n"));
+			if (started.getCount() > 0) {
+				started.countDown();
+				sleep(1000);
+			}
+		})), properties);
+
+		consumers.start();
+		assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+		redis.opsForStream().trim(stream, 0);
+		consumers.stop();
+
+		assertThat(handled).containsExactly("1", "2", "3");
+		factory.destroy();
+	}
+
+	@Test
+	void skipsAWaitingEntryThatSomeoneElseFinished() throws Exception {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		var handled = new CopyOnWriteArrayList<String>();
+		var started = new CountDownLatch(1);
+		var properties = new RedisStreamsProperties(READ_FAST,
+				new RedisStreamsProperties.ReclaimSettings(Duration.ofHours(1), Duration.ofMillis(300), 100, 10));
+		add(redis, stream, "n", "1");
+		var second = redis.opsForStream().add(StreamRecords.newRecord().in(stream).ofMap(Map.of("n", "2")));
+		var consumers = new RedisStreamConsumers(redis, List.of(new RedisStreamSubscription(stream, "g", "c1", entry -> {
+			handled.add(entry.getValue().get("n"));
+			started.countDown();
+			sleep(1000);
+		})), properties);
+
+		consumers.start();
+		assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+		redis.opsForStream().acknowledge(stream, "g", second);
+		consumers.stop();
+
+		assertThat(handled).containsExactly("1");
 		factory.destroy();
 	}
 

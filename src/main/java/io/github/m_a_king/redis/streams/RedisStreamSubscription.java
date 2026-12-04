@@ -11,8 +11,11 @@ import org.springframework.data.redis.stream.StreamListener;
  * An entry is acknowledged when the listener returns normally. When it throws, the entry stays pending and is
  * delivered again after {@code redis-streams.reclaim.abandoned-after}, up to {@code redis-streams.reclaim.max-deliveries}
  * times in total. The listener must tolerate the same entry more
- * than once, including concurrently: the time counts from the moment the entry was read, so it includes waiting for the
- * entries read together with it.
+ * than once, for example when the instance stopped right before acknowledging it. It can even arrive concurrently when an
+ * instance was paused or cut off from Redis for that long.
+ * <p>
+ * Other than that, an entry is not taken over while the instance that read it still works on it or on an entry read
+ * together with it, however long that takes. A listener that can hang therefore needs a timeout of its own.
  *
  * @param stream the stream key
  * @param group the consumer group, created at startup if absent
