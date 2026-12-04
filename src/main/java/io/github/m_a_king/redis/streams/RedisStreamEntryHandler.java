@@ -67,8 +67,8 @@ class RedisStreamEntryHandler {
 		}
 	}
 
-	// Anything but a RuntimeException ends the read loop of the container for good: an Error, or a checked exception
-	// a Kotlin listener throws without declaring it.
+	// An Error must not end the loop calling this, and a Kotlin listener can throw a checked exception without declaring
+	// it.
 	private static void call(Runnable code) {
 		try {
 			code.run();
@@ -78,6 +78,11 @@ class RedisStreamEntryHandler {
 		}
 		catch (Throwable e) {
 			throw new IllegalStateException("Listener failed", e);
+		}
+		finally {
+			// A listener may leave the thread interrupted. Every Redis command after it would fail, the acknowledgement
+			// first. Stopping does not rely on the flag.
+			Thread.interrupted();
 		}
 	}
 }

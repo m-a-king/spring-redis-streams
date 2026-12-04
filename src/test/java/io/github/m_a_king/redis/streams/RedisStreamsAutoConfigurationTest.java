@@ -39,7 +39,7 @@ class RedisStreamsAutoConfigurationTest {
 		runner.withBean("redisStreamConsumers", RedisStreamConsumers.class,
 				() -> {
 					var factory = RedisContainer.connectionFactory();
-					return new RedisStreamConsumers(factory, RedisContainer.template(factory), List.of(),
+					return new RedisStreamConsumers(RedisContainer.template(factory), List.of(),
 							new RedisStreamsProperties(
 									new RedisStreamsProperties.ConsumerSettings(Duration.ofSeconds(1), 10, Duration.ofSeconds(1),
 											Duration.ofSeconds(1)),

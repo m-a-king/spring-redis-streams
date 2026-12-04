@@ -29,7 +29,7 @@ RedisStreamSubscription orders(Billing billing) {
 }
 ```
 
-On top of Spring Data Redis' listener container you get:
+You get:
 
 - **Acknowledgement after handling.** An entry is acknowledged when your listener returns and stays pending when it throws.
 - **Reading that survives errors.** An exception does not end the subscription, and a deleted stream or group is created again.
@@ -47,7 +47,7 @@ The same entry can arrive more than once, so the listener must tolerate duplicat
 |---|---|
 | `ACKNOWLEDGE` (default) | Acknowledged, stays in the stream |
 | `ACKNOWLEDGE_AND_DELETE` | Acknowledged, and deleted if no other group still has to acknowledge it. Use it in every group of the stream. Needs Redis 8.2 |
-| `MANUAL` | Nothing, your listener acknowledges |
+| `MANUAL` | Nothing, your listener acknowledges before it returns. An entry still pending after that is delivered again |
 
 ### Entries that keep failing
 
@@ -86,13 +86,13 @@ Reading an entry counts as a delivery even when the instance stops before the li
 
 ## Several Redis connections
 
-Subscriptions use the only, or the primary, `RedisConnectionFactory` and `StringRedisTemplate`. For another connection create your own `RedisStreamConsumers` and pass it the subscriptions it should run:
+Subscriptions use the only, or the primary, `StringRedisTemplate`. For another connection create your own `RedisStreamConsumers` and pass it the subscriptions it should run:
 
 ```java
 @Bean
-RedisStreamConsumers reportConsumers(@Qualifier("reports") RedisConnectionFactory factory,
-        @Qualifier("reports") StringRedisTemplate redis, RedisStreamsProperties properties) {
-    return new RedisStreamConsumers(factory, redis, List.of(new RedisStreamSubscription(...)), properties);
+RedisStreamConsumers reportConsumers(@Qualifier("reports") StringRedisTemplate redis,
+        RedisStreamsProperties properties) {
+    return new RedisStreamConsumers(redis, List.of(new RedisStreamSubscription(...)), properties);
 }
 ```
 

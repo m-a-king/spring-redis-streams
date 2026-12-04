@@ -33,7 +33,8 @@ class RedisStreamReclaimer {
 		this.maxDeliveries = maxDeliveries;
 	}
 
-	void reclaim(RedisStreamSubscription subscription, Duration abandonedAfter, BooleanSupplier stopped) {
+	void reclaim(ActiveSubscription active, Duration abandonedAfter, BooleanSupplier stopped) {
+		var subscription = active.subscription();
 		Range<String> range = Range.unbounded();
 		List<PendingMessage> page;
 		do {
@@ -44,7 +45,7 @@ class RedisStreamReclaimer {
 				if (stopped.getAsBoolean()) {
 					return;
 				}
-				takeOver(subscription, pending, abandonedAfter);
+				takeOver(active, pending, abandonedAfter);
 			}
 			if (!page.isEmpty()) {
 				range = Range.rightUnbounded(Range.Bound.inclusive(following(page.get(page.size() - 1).getId())));
@@ -60,24 +61,25 @@ class RedisStreamReclaimer {
 
 	// One at a time and right before handling it: claiming counts as a delivery and restarts the idle time, so entries
 	// claimed together would be counted as delivered, or taken by another instance, while still waiting for their turn.
-	private void takeOver(RedisStreamSubscription subscription, PendingMessage pending, Duration abandonedAfter) {
+	private void takeOver(ActiveSubscription active, PendingMessage pending, Duration abandonedAfter) {
+		var subscription = active.subscription();
 		redis.<String, String> opsForStream()
 				.claim(subscription.stream(), subscription.group(), subscription.consumer(), abandonedAfter, pending.getId())
-				.forEach(entry -> handle(subscription, entry, pending.getTotalDeliveryCount()));
+				.forEach(entry -> handle(active, entry, pending.getTotalDeliveryCount()));
 	}
 
 	// One failing entry must not keep the others from being handled; it stays pending for the next scan.
-	private void handle(RedisStreamSubscription subscription, MapRecord<String, String, String> entry, long deliveries) {
+	private void handle(ActiveSubscription active, MapRecord<String, String, String> entry, long deliveries) {
 		try {
 			if (deliveries < maxDeliveries) {
-				entryHandler.handle(subscription, entry);
+				entryHandler.handle(active.subscription(), entry);
 			}
 			else {
-				entryHandler.giveUp(subscription, entry, deliveries);
+				entryHandler.giveUp(active.subscription(), entry, deliveries);
 			}
 		}
-		catch (RuntimeException e) {
-			log.warn("Could not handle taken-over entry {} of stream {}", entry.getId(), subscription.stream(), e);
+		catch (Throwable e) {
+			log.warn("Could not handle taken-over entry {} of stream {}", entry.getId(), entry.getStream(), e);
 		}
 	}
 }

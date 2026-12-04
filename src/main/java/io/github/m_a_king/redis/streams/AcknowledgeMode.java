@@ -18,7 +18,8 @@ public enum AcknowledgeMode {
 	ACKNOWLEDGE_AND_DELETE,
 
 	/**
-	 * Leave acknowledging to the listener.
+	 * Leave acknowledging to the listener, before it returns. An entry that is still pending afterwards counts as failed and
+	 * is delivered again.
 	 */
 	MANUAL
 }
