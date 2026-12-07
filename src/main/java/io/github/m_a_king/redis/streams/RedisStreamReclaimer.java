@@ -12,6 +12,8 @@ import org.springframework.data.redis.connection.stream.PendingMessage;
 import org.springframework.data.redis.connection.stream.RecordId;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
+import io.github.m_a_king.redis.streams.RedisStreamsProperties.ReclaimSettings;
+
 /**
  * Takes over pending entries whose consumer stopped acknowledging them and hands them to the subscription's listener,
  * or gives up on those delivered too often.
@@ -22,15 +24,12 @@ class RedisStreamReclaimer {
 
 	private final StringRedisTemplate redis;
 	private final RedisStreamEntryHandler entryHandler;
-	private final long batchSize;
-	private final long maxDeliveries;
+	private final ReclaimSettings settings;
 
-	RedisStreamReclaimer(StringRedisTemplate redis, RedisStreamEntryHandler entryHandler, long batchSize,
-			long maxDeliveries) {
+	RedisStreamReclaimer(StringRedisTemplate redis, RedisStreamEntryHandler entryHandler, ReclaimSettings settings) {
 		this.redis = redis;
 		this.entryHandler = entryHandler;
-		this.batchSize = batchSize;
-		this.maxDeliveries = maxDeliveries;
+		this.settings = settings;
 	}
 
 	void reclaim(ActiveSubscription active, Duration abandonedAfter, BooleanSupplier stopped) {
@@ -39,7 +38,7 @@ class RedisStreamReclaimer {
 		List<PendingMessage> page;
 		do {
 			page = redis.opsForStream()
-					.pending(subscription.stream(), subscription.group(), range, batchSize, abandonedAfter)
+					.pending(subscription.stream(), subscription.group(), range, settings.batchSize(), abandonedAfter)
 					.toList();
 			for (var pending : page) {
 				if (stopped.getAsBoolean()) {
@@ -51,7 +50,7 @@ class RedisStreamReclaimer {
 				range = Range.rightUnbounded(Range.Bound.inclusive(following(page.get(page.size() - 1).getId())));
 			}
 		}
-		while (!page.isEmpty() && page.size() == batchSize);
+		while (!page.isEmpty() && page.size() == settings.batchSize());
 	}
 
 	// Spring Data Redis treats an exclusive bound of XPENDING as inclusive, so the next id is spelled out.
@@ -63,19 +62,36 @@ class RedisStreamReclaimer {
 	// claimed together would be counted as delivered, or taken by another instance, while still waiting for their turn.
 	private void takeOver(ActiveSubscription active, PendingMessage pending, Duration abandonedAfter) {
 		var subscription = active.subscription();
-		if (active.isUnfinished(pending.getId())) {
+		var due = dueAfter(abandonedAfter, pending.getTotalDeliveryCount());
+		if (active.isUnfinished(pending.getId()) || pending.getElapsedTimeSinceLastDelivery().compareTo(due) < 0) {
 			return;
 		}
 		redis.<String, String> opsForStream()
-				.claim(subscription.stream(), subscription.group(), subscription.consumer(), abandonedAfter, pending.getId())
+				.claim(subscription.stream(), subscription.group(), subscription.consumer(), due, pending.getId())
 				.forEach(entry -> handle(active, entry, pending.getTotalDeliveryCount()));
+	}
+
+	// Redis cannot tell an entry whose listener threw from one whose instance is gone, so both wait longer the more
+	// often the entry was delivered. An entry that is given up on has nothing to wait for.
+	private Duration dueAfter(Duration abandonedAfter, long deliveries) {
+		if (deliveries >= settings.maxDeliveries()) {
+			return abandonedAfter;
+		}
+		var shortest = millis(abandonedAfter);
+		var grown = shortest * Math.pow(settings.backoffMultiplier(), Math.max(deliveries - 1, 0));
+		return Duration.ofMillis((long) Math.max(Math.min(grown, millis(settings.maxBackoff())), shortest));
+	}
+
+	// Not Duration.toMillis(), which throws for a duration too long to count in milliseconds.
+	private static double millis(Duration duration) {
+		return duration.getSeconds() * 1000.0 + duration.getNano() / 1_000_000.0;
 	}
 
 	// One failing entry must not keep the others from being handled; it stays pending for the next scan.
 	private void handle(ActiveSubscription active, MapRecord<String, String, String> entry, long deliveries) {
 		active.begin(List.of(entry.getId()));
 		try {
-			if (deliveries < maxDeliveries) {
+			if (deliveries < settings.maxDeliveries()) {
 				entryHandler.handle(active.subscription(), entry);
 			}
 			else {

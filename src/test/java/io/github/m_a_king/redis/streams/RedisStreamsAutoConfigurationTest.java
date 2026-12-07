@@ -43,7 +43,7 @@ class RedisStreamsAutoConfigurationTest {
 							new RedisStreamsProperties(
 									new RedisStreamsProperties.ConsumerSettings(Duration.ofSeconds(1), 10, Duration.ofSeconds(1),
 											Duration.ofSeconds(1)),
-									new RedisStreamsProperties.ReclaimSettings(Duration.ofSeconds(30), Duration.ofSeconds(30), 100, 10)));
+									new RedisStreamsProperties.ReclaimSettings(Duration.ofSeconds(30), Duration.ofSeconds(30), 100, 10, 2, Duration.ofMinutes(10))));
 				})
 				.run(context -> assertThat(context).hasNotFailed().getBeans(RedisStreamConsumers.class).hasSize(2));
 	}
