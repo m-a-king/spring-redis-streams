@@ -24,6 +24,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.data.domain.Range;
+import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceClientConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
@@ -513,6 +514,40 @@ class RedisStreamConsumersTest {
 		assertThat(consumerNames(redis, stream, "fails")).containsExactly("c1");
 		assertThat(pending(redis, stream, "fails")).isEqualTo(1);
 		factory.destroy();
+	}
+
+	@Test
+	@ExtendWith(OutputCaptureExtension.class)
+	void removesItsConsumerOnStopWhenThisMachineIsSlowToAskRedis(CapturedOutput output) throws Exception {
+		var factory = RedisContainer.connectionFactory();
+		var slow = new AtomicBoolean();
+		var redis = new StringRedisTemplate(factory) {
+
+			@Override
+			protected RedisConnection preProcessConnection(RedisConnection connection, boolean existingConnection) {
+				if (slow.get()) {
+					sleep(1500);
+				}
+				return super.preProcessConnection(connection, existingConnection);
+			}
+		};
+		var observerFactory = RedisContainer.connectionFactory();
+		var observer = RedisContainer.template(observerFactory);
+		var stream = "s-" + UUID.randomUUID();
+		var consumers = new RedisStreamConsumers(redis,
+				List.of(new RedisStreamSubscription(stream, "g", "c1", entry -> {})), FAST);
+		consumers.start();
+		Thread.sleep(500);
+		assertThat(consumerNames(observer, stream, "g")).containsExactly("c1");
+
+		slow.set(true);
+		consumers.stop();
+		// What the application context does next.
+		factory.destroy();
+
+		assertThat(consumerNames(observer, stream, "g")).isEmpty();
+		assertThat(output).doesNotContain("Could not remove unused consumers");
+		observerFactory.destroy();
 	}
 
 	@Test

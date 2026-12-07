@@ -3,6 +3,7 @@ package io.github.m_a_king.redis.streams;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -118,7 +119,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 		current.reclaimWorkers().shutdownNow();
 		current.renewals().shutdownNow();
 		if (current.readers().isTerminated() && current.reclaimWorkers().isTerminated()) {
-			removeConsumers(current.active());
+			removeConsumers(current.active(), deadline);
 		}
 	}
 
@@ -192,13 +193,22 @@ public class RedisStreamConsumers implements SmartLifecycle {
 	}
 
 	// On a thread of its own, because with Redis gone every removal would wait for the command timeout and hold up the
-	// shutdown.
-	private void removeConsumers(List<ActiveSubscription> active) {
-		var removal = new Thread(() -> active.forEach(each -> unusedConsumers.removeOwn(each.subscription())),
-				"redis-stream-cleanup");
+	// shutdown. That wait only starts once Redis is asked: a thread given up on while this machine is still slow to get
+	// there would go on after the connection factory closed.
+	private void removeConsumers(List<ActiveSubscription> active, long deadline) {
+		var asked = new CountDownLatch(1);
+		var removal = new Thread(() -> {
+			try {
+				active.forEach(each -> unusedConsumers.removeOwn(each.subscription(), asked::countDown));
+			}
+			finally {
+				asked.countDown();
+			}
+		}, "redis-stream-cleanup");
 		removal.setDaemon(true);
 		removal.start();
 		try {
+			asked.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
 			removal.join(REMOVAL_TIMEOUT.toMillis());
 		}
 		catch (InterruptedException e) {
