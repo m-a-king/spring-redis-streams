@@ -67,6 +67,10 @@ class RedisStreamListenerMethods implements SmartInitializingSingleton {
 				}
 			});
 		}
+		verifyConsumersExist();
+	}
+
+	private void verifyConsumersExist() {
 		if (!subscriptions.isEmpty() && !beanFactory.containsLocalBean(RedisStreamsAutoConfiguration.CONSUMERS_BEAN)) {
 			throw new IllegalStateException("Found @RedisStreamListener methods but nothing to run them. They need exactly "
 					+ "one StringRedisTemplate, or a primary one");
