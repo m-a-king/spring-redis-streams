@@ -338,7 +338,7 @@ class RedisStreamConsumersTest {
 			listenerCalls.incrementAndGet();
 			throw new IllegalStateException("always fails");
 		}).withAcknowledgeMode(AcknowledgeMode.ACKNOWLEDGE_AND_DELETE)
-				.withExhaustedHandler(entry -> exhausted.add(entry.getValue().get("n")));
+				.withExhaustedHandler(given -> exhausted.add(given.entry().getValue().get("n")));
 		var consumers = new RedisStreamConsumers(redis, List.of(subscription), threeDeliveries());
 		redis.opsForStream().createGroup(stream, ReadOffset.from("0"), "g");
 		add(redis, stream, "n", "1");
@@ -1063,7 +1063,7 @@ class RedisStreamConsumersTest {
 		var stream = "s-" + UUID.randomUUID();
 		var exhausted = new ArrayList<String>();
 		var subscription = new RedisStreamSubscription(stream, "g", "c1", entry -> {})
-				.withExhaustedHandler(entry -> exhausted.add(entry.getValue().get("n")));
+				.withExhaustedHandler(given -> exhausted.add(given.entry().getValue().get("n")));
 		var consumers = new RedisStreamConsumers(redis, List.of(subscription), threeDeliveries());
 		redis.opsForStream().createGroup(stream, ReadOffset.from("0"), "g");
 		add(redis, stream, "n", "delivered three times");

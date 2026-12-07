@@ -97,7 +97,7 @@ class RedisStreamListenerTest {
 	void sendsAnExhaustedEntryToTheNamedHandlerBean() {
 		BlockingQueue<String> exhausted = new LinkedBlockingQueue<>();
 		runner.withBean(FailingListener.class)
-				.withBean("failures", ExhaustedEntryHandler.class, () -> entry -> exhausted.add(entry.getValue().get("n")))
+				.withBean("failures", ExhaustedEntryHandler.class, () -> given -> exhausted.add(given.entry().getValue().get("n")))
 				.run(context -> {
 					add(context.getBean(StringRedisTemplate.class));
 

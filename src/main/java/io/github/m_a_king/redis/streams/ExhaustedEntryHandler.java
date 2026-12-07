@@ -1,7 +1,5 @@
 package io.github.m_a_king.redis.streams;
 
-import org.springframework.data.redis.connection.stream.MapRecord;
-
 /**
  * Decides what becomes of an entry that was delivered as often as allowed and never acknowledged, for example by
  * recording the failure or copying the entry to another stream.
@@ -13,5 +11,5 @@ import org.springframework.data.redis.connection.stream.MapRecord;
 @FunctionalInterface
 public interface ExhaustedEntryHandler {
 
-	void handle(MapRecord<String, String, String> entry);
+	void handle(ExhaustedEntry exhausted);
 }

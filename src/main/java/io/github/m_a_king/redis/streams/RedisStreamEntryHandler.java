@@ -52,7 +52,7 @@ class RedisStreamEntryHandler {
 					subscription.stream(), subscription.group(), deliveries);
 		}
 		else {
-			call(() -> handler.handle(entry));
+			call(() -> handler.handle(new ExhaustedEntry(entry, subscription.group(), deliveries)));
 		}
 		redis.opsForStream().acknowledge(subscription.group(), entry);
 	}
