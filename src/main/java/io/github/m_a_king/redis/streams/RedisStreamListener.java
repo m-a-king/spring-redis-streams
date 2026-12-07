@@ -27,7 +27,8 @@ public @interface RedisStreamListener {
 	String stream();
 
 	/**
-	 * The consumer group, created at startup if absent.
+	 * The consumer group. Every application needs its own. Created at startup if absent, and then reads the stream from
+	 * its beginning.
 	 */
 	String group();
 
