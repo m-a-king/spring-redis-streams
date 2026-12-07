@@ -1,15 +1,10 @@
 plugins {
     `java-library`
-    `maven-publish`
+    id("com.vanniktech.maven.publish") version "0.37.0"
 }
 
 group = "io.github.m-a-king"
-version = "0.1.0"
-
-java {
-    withSourcesJar()
-    withJavadocJar()
-}
+version = "1.0.0"
 
 tasks.withType<JavaCompile>().configureEach {
     options.release = 17
@@ -55,24 +50,52 @@ tasks.test {
     useJUnitPlatform()
 }
 
+tasks.jar {
+    manifest {
+        attributes("Automatic-Module-Name" to "io.github.m_a_king.redis.streams")
+    }
+    from("LICENSE") {
+        into("META-INF")
+    }
+}
+
+// The versions the library was built with, since the platform above is not published.
 publishing {
-    publications {
-        create<MavenPublication>("library") {
-            from(components["java"])
-            versionMapping {
-                allVariants {
-                    fromResolutionResult()
-                }
+    publications.withType<MavenPublication>().configureEach {
+        versionMapping {
+            allVariants {
+                fromResolutionResult()
             }
-            pom {
-                description = "Consumer-group subscriptions to Redis Streams for Spring Boot"
-                licenses {
-                    license {
-                        name = "Apache License, Version 2.0"
-                        url = "https://www.apache.org/licenses/LICENSE-2.0"
-                    }
-                }
+        }
+    }
+}
+
+mavenPublishing {
+    publishToMavenCentral()
+    signAllPublications()
+
+    pom {
+        name = "Spring Redis Streams"
+        description = "Consumer-group subscriptions to Redis Streams for Spring Boot"
+        inceptionYear = "2026"
+        url = "https://github.com/m-a-king/spring-redis-streams"
+        licenses {
+            license {
+                name = "Apache License, Version 2.0"
+                url = "https://www.apache.org/licenses/LICENSE-2.0"
             }
+        }
+        developers {
+            developer {
+                id = "m-a-king"
+                name = "m-a-king"
+                url = "https://github.com/m-a-king"
+            }
+        }
+        scm {
+            url = "https://github.com/m-a-king/spring-redis-streams"
+            connection = "scm:git:https://github.com/m-a-king/spring-redis-streams.git"
+            developerConnection = "scm:git:ssh://git@github.com/m-a-king/spring-redis-streams.git"
         }
     }
 }
