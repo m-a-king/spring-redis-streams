@@ -37,12 +37,15 @@ dependencies {
 
     api("org.springframework.data:spring-data-redis")
     implementation("org.springframework.boot:spring-boot-autoconfigure")
-    implementation("org.springframework.boot:spring-boot-data-redis")
+    implementation("org.slf4j:slf4j-api")
     compileOnly("org.jspecify:jspecify")
+    // Only to tell whether the application's Lettuce connections are pooled. The application chooses its driver.
+    compileOnly("io.lettuce:lettuce-core")
     annotationProcessor("org.springframework.boot:spring-boot-configuration-processor")
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testImplementation("org.springframework.boot:spring-boot-starter-data-redis")
+    testImplementation("org.apache.commons:commons-pool2")
     testImplementation("org.testcontainers:testcontainers")
     testImplementation("org.testcontainers:testcontainers-junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")

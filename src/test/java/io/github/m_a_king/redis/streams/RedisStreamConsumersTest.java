@@ -20,6 +20,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.data.domain.Range;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceClientConfiguration;
@@ -589,9 +592,17 @@ class RedisStreamConsumersTest {
 			@Override
 			public <HK, HV> StreamOperations<String, HK, HV> opsForStream() {
 				if (Thread.currentThread().getName().startsWith("redis-stream-consumer-") && failures.getAndDecrement() > 0) {
-					throw new OutOfMemoryError("reading and recovering fail");
+					throw new OutOfMemoryError("recovering fails");
 				}
 				return super.opsForStream();
+			}
+
+			@Override
+			public org.springframework.data.redis.connection.RedisConnectionFactory getRequiredConnectionFactory() {
+				if (Thread.currentThread().getName().startsWith("redis-stream-consumer-") && failures.getAndDecrement() > 0) {
+					throw new OutOfMemoryError("reading fails");
+				}
+				return super.getRequiredConnectionFactory();
 			}
 		};
 		var stream = "s-" + UUID.randomUUID();
@@ -604,6 +615,7 @@ class RedisStreamConsumersTest {
 		add(redis, stream, "n", "1");
 
 		assertThat(received.poll(5, TimeUnit.SECONDS)).isEqualTo("1");
+		assertThat(failures).hasNegativeValue();
 		consumers.stop();
 		factory.destroy();
 	}
@@ -881,6 +893,93 @@ class RedisStreamConsumersTest {
 		factory.destroy();
 	}
 
+	@Test
+	void readsOnOneConnectionInsteadOfOpeningOneForEveryRead() throws Exception {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		var consumers = new RedisStreamConsumers(redis,
+				List.of(new RedisStreamSubscription(stream, "g", "c1", entry -> {})), FAST);
+		consumers.start();
+		Thread.sleep(500);
+		var readsBefore = readGroupCalls(redis);
+		var connectionsBefore = connectionsOpened(redis);
+
+		Thread.sleep(2000);
+
+		assertThat(readGroupCalls(redis) - readsBefore).isGreaterThanOrEqualTo(5);
+		assertThat(connectionsOpened(redis) - connectionsBefore).isZero();
+		consumers.stop();
+		factory.destroy();
+	}
+
+	@Test
+	void readsOnANewConnectionAfterTheOneItKeptFailed() throws Exception {
+		var withoutReconnecting = LettuceClientConfiguration.builder()
+				.clientOptions(io.lettuce.core.ClientOptions.builder().autoReconnect(false).build())
+				.build();
+		var factory = new LettuceConnectionFactory(new RedisStandaloneConfiguration(RedisContainer.REDIS.getHost(),
+				RedisContainer.REDIS.getMappedPort(6379)), withoutReconnecting);
+		factory.afterPropertiesSet();
+		factory.start();
+		var redis = RedisContainer.template(factory);
+		var observerFactory = RedisContainer.connectionFactory();
+		var observer = RedisContainer.template(observerFactory);
+		var stream = "s-" + UUID.randomUUID();
+		BlockingQueue<String> received = new LinkedBlockingQueue<>();
+		var consumers = new RedisStreamConsumers(redis,
+				List.of(new RedisStreamSubscription(stream, "g", "c1", entry -> received.add(entry.getValue().get("n")))),
+				FAST);
+		consumers.start();
+		Thread.sleep(500);
+
+		var reading = observer.getClientList().stream()
+				.filter(client -> "xreadgroup".equals(client.getLastCommand()))
+				.toList();
+		reading.forEach(client -> {
+			var address = client.getAddressPort().split(":");
+			observer.killClient(address[0], Integer.parseInt(address[1]));
+		});
+		add(observer, stream, "n", "1");
+
+		assertThat(reading).hasSize(1);
+		assertThat(received.poll(5, TimeUnit.SECONDS)).isEqualTo("1");
+		consumers.stop();
+		factory.destroy();
+		observerFactory.destroy();
+	}
+
+	@Test
+	void borrowsAConnectionOnlyWhileReadingWhenTheFactoryPools() throws Exception {
+		var pool = new org.apache.commons.pool2.impl.GenericObjectPoolConfig<io.lettuce.core.api.StatefulConnection<?, ?>>();
+		pool.setMaxTotal(2);
+		pool.setMaxWait(Duration.ofSeconds(2));
+		var factory = new LettuceConnectionFactory(new RedisStandaloneConfiguration(RedisContainer.REDIS.getHost(),
+				RedisContainer.REDIS.getMappedPort(6379)),
+				org.springframework.data.redis.connection.lettuce.LettucePoolingClientConfiguration.builder()
+						.poolConfig(pool).build());
+		factory.afterPropertiesSet();
+		factory.start();
+		var redis = RedisContainer.template(factory);
+		BlockingQueue<String> received = new LinkedBlockingQueue<>();
+		var streams = Stream.generate(() -> "s-" + UUID.randomUUID()).limit(4).toList();
+		var consumers = new RedisStreamConsumers(redis, streams.stream()
+				.map(stream -> new RedisStreamSubscription(stream, "g", "c1", entry -> received.add(entry.getStream())))
+				.toList(), FAST);
+		consumers.start();
+		Thread.sleep(500);
+
+		streams.forEach(stream -> add(redis, stream, "n", "1"));
+
+		var served = new ArrayList<String>();
+		for (int i = 0; i < streams.size(); i++) {
+			served.add(received.poll(5, TimeUnit.SECONDS));
+		}
+		assertThat(served).containsExactlyInAnyOrderElementsOf(streams);
+		consumers.stop();
+		factory.destroy();
+	}
+
 	private static List<String> consumerNames(StringRedisTemplate redis, String stream, String group) {
 		return redis.opsForStream().consumers(stream, group).stream().map(consumer -> consumer.consumerName()).toList();
 	}
@@ -908,6 +1007,17 @@ class RedisStreamConsumersTest {
 				connection.serverCommands().info("commandstats"));
 		var line = stats.getProperty("cmdstat_xreadgroup", "calls=0,");
 		return Long.parseLong(line.substring("calls=".length(), line.indexOf(',')));
+	}
+
+	private static long connectionsOpened(StringRedisTemplate redis) {
+		var stats = redis.execute((org.springframework.data.redis.core.RedisCallback<java.util.Properties>) connection ->
+				connection.serverCommands().info("stats"));
+		return Long.parseLong(stats.getProperty("total_connections_received"));
+	}
+
+	private static void deliverAgainToGoneConsumer(StringRedisTemplate redis, String stream) {
+		var id = redis.opsForStream().pending(stream, "g", Range.unbounded(), 1).get(0).getId();
+		redis.<String, String> opsForStream().claim(stream, "g", "gone", Duration.ZERO, id);
 	}
 
 	private static void readAsGoneConsumer(StringRedisTemplate redis, String stream) {

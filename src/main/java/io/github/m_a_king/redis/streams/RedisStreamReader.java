@@ -4,15 +4,22 @@ import java.time.Duration;
 import java.util.List;
 import java.util.function.BooleanSupplier;
 
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.NestedExceptionUtils;
+import org.springframework.data.redis.connection.RedisConnection;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.connection.lettuce.LettucePoolingClientConfiguration;
 import org.springframework.data.redis.connection.stream.Consumer;
 import org.springframework.data.redis.connection.stream.MapRecord;
 import org.springframework.data.redis.connection.stream.ReadOffset;
 import org.springframework.data.redis.connection.stream.StreamOffset;
 import org.springframework.data.redis.connection.stream.StreamReadOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.serializer.RedisSerializer;
+import org.springframework.util.ClassUtils;
 
 import io.github.m_a_king.redis.streams.RedisStreamsProperties.ConsumerSettings;
 
@@ -29,11 +36,30 @@ class RedisStreamReader {
 	private final StringRedisTemplate redis;
 	private final RedisStreamEntryHandler entryHandler;
 	private final ConsumerSettings settings;
+	private final boolean keepsConnection;
 
 	RedisStreamReader(StringRedisTemplate redis, RedisStreamEntryHandler entryHandler, ConsumerSettings settings) {
 		this.redis = redis;
 		this.entryHandler = entryHandler;
 		this.settings = settings;
+		this.keepsConnection = opensAConnectionForEveryRead(redis.getRequiredConnectionFactory());
+	}
+
+	// A blocking read cannot share the connection other commands use. Lettuce without a pool opens one for it and closes
+	// it afterwards, so the reader keeps its own. A pool already reuses connections, and keeping one of them would take
+	// it from everyone else for good.
+	private static boolean opensAConnectionForEveryRead(RedisConnectionFactory factory) {
+		return ClassUtils.isPresent("io.lettuce.core.RedisClient", RedisStreamReader.class.getClassLoader())
+				&& LettuceFactories.isUnpooled(factory);
+	}
+
+	// Apart, so that an application using another driver never loads the Lettuce classes.
+	private static final class LettuceFactories {
+
+		static boolean isUnpooled(RedisConnectionFactory factory) {
+			return factory instanceof LettuceConnectionFactory lettuce
+					&& !(lettuce.getClientConfiguration() instanceof LettucePoolingClientConfiguration);
+		}
 	}
 
 	void createGroupIfAbsent(RedisStreamSubscription subscription) {
@@ -52,16 +78,32 @@ class RedisStreamReader {
 	 * @param cancelled the rest of the current batch is dropped once this is true; it stays pending
 	 */
 	void read(ActiveSubscription active, BooleanSupplier stopped, BooleanSupplier cancelled) {
-		while (!stopped.getAsBoolean()) {
-			try {
-				handle(active, nextBatch(active.subscription()), cancelled);
-			}
-			// Also an Error: this loop is all that reads the stream.
-			catch (Throwable e) {
-				if (!stopped.getAsBoolean()) {
-					recover(active.subscription(), e);
+		RedisConnection connection = null;
+		try {
+			while (!stopped.getAsBoolean()) {
+				try {
+					if (connection == null) {
+						connection = redis.getRequiredConnectionFactory().getConnection();
+					}
+					var batch = nextBatch(connection, active.subscription());
+					if (!keepsConnection) {
+						close(connection);
+						connection = null;
+					}
+					handle(active, batch, cancelled);
+				}
+				// Also an Error: this loop is all that reads the stream.
+				catch (Throwable e) {
+					close(connection);
+					connection = null;
+					if (!stopped.getAsBoolean()) {
+						recover(active.subscription(), e);
+					}
 				}
 			}
+		}
+		finally {
+			close(connection);
 		}
 	}
 
@@ -83,12 +125,32 @@ class RedisStreamReader {
 		}
 	}
 
-	private List<MapRecord<String, String, String>> nextBatch(RedisStreamSubscription subscription) {
+	@SuppressWarnings("unchecked")
+	private List<MapRecord<String, String, String>> nextBatch(RedisConnection connection,
+			RedisStreamSubscription subscription) {
+		var keys = (RedisSerializer<String>) redis.getKeySerializer();
+		var fields = (RedisSerializer<String>) redis.getHashKeySerializer();
+		var values = (RedisSerializer<String>) redis.getHashValueSerializer();
 		var options = StreamReadOptions.empty().count(settings.batchSize()).block(settings.pollTimeout());
-		var entries = redis.<String, String> opsForStream()
-				.read(Consumer.from(subscription.group(), subscription.consumer()), options,
-						StreamOffset.create(subscription.stream(), ReadOffset.lastConsumed()));
-		return entries == null ? List.of() : entries;
+		var entries = connection.streamCommands()
+				.xReadGroup(Consumer.from(subscription.group(), subscription.consumer()), options,
+						StreamOffset.create(keys.serialize(subscription.stream()), ReadOffset.lastConsumed()));
+		if (entries == null) {
+			return List.of();
+		}
+		return entries.stream().map(entry -> entry.deserialize(keys, fields, values)).toList();
+	}
+
+	private static void close(@Nullable RedisConnection connection) {
+		if (connection == null) {
+			return;
+		}
+		try {
+			connection.close();
+		}
+		catch (RuntimeException e) {
+			log.debug("Could not close the connection a stream was read on", e);
+		}
 	}
 
 	private void handle(ActiveSubscription active, MapRecord<String, String, String> entry) {
