@@ -10,7 +10,7 @@ Available from Maven Central:
 
 ```kotlin
 dependencies {
-    implementation("io.github.m-a-king:spring-redis-streams:1.0.0")
+    implementation("io.github.m-a-king:spring-redis-streams:1.0.1")
 }
 ```
 
@@ -18,7 +18,7 @@ dependencies {
 <dependency>
     <groupId>io.github.m-a-king</groupId>
     <artifactId>spring-redis-streams</artifactId>
-    <version>1.0.0</version>
+    <version>1.0.1</version>
 </dependency>
 ```
 
