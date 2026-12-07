@@ -1087,6 +1087,59 @@ class RedisStreamConsumersTest {
 	}
 
 	@Test
+	void refusesToStartWhenOnlySomeGroupsOfAStreamDeleteWhatTheyAcknowledged() {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		var consumers = new RedisStreamConsumers(redis,
+				List.of(new RedisStreamSubscription(stream, "g1", "c1", entry -> {})
+						.withAcknowledgeMode(AcknowledgeMode.ACKNOWLEDGE_AND_DELETE),
+						new RedisStreamSubscription(stream, "g2", "c1", entry -> {})), FAST);
+
+		assertThatThrownBy(consumers::start).isInstanceOf(IllegalStateException.class)
+				.hasMessageContaining(stream)
+				.hasMessageContaining("ACKNOWLEDGE_AND_DELETE");
+		assertThat(consumers.isRunning()).isFalse();
+		assertThat(redis.hasKey(stream)).isFalse();
+		factory.destroy();
+	}
+
+	@Test
+	void startsWhenAGroupThatDeletesSharesAStreamWithOneThatAcknowledgesItself() {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		var consumers = new RedisStreamConsumers(redis,
+				List.of(new RedisStreamSubscription(stream, "g1", "c1", entry -> {})
+						.withAcknowledgeMode(AcknowledgeMode.ACKNOWLEDGE_AND_DELETE),
+						new RedisStreamSubscription(stream, "g2", "c1", entry -> {})
+								.withAcknowledgeMode(AcknowledgeMode.MANUAL)), FAST);
+
+		consumers.start();
+
+		assertThat(consumers.isRunning()).isTrue();
+		consumers.stop();
+		factory.destroy();
+	}
+
+	@Test
+	@ExtendWith(OutputCaptureExtension.class)
+	void letsStreamsDifferInModeAndShareAGroupName(CapturedOutput output) {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var consumers = new RedisStreamConsumers(redis,
+				List.of(new RedisStreamSubscription("s-" + UUID.randomUUID(), "g", "c1", entry -> {})
+						.withAcknowledgeMode(AcknowledgeMode.ACKNOWLEDGE_AND_DELETE),
+						new RedisStreamSubscription("s-" + UUID.randomUUID(), "g", "c1", entry -> {})), FAST);
+
+		consumers.start();
+		consumers.stop();
+
+		assertThat(output).doesNotContain("subscriptions. Each entry goes to only one of them");
+		factory.destroy();
+	}
+
+	@Test
 	void rejectsSettingsThatWouldStopDeliveries() {
 		var consumer = RedisStreamsProperties.defaults().consumer();
 		var reclaim = RedisStreamsProperties.defaults().reclaim();
@@ -1100,6 +1153,23 @@ class RedisStreamConsumersTest {
 		assertThatThrownBy(() -> reclaim.withMaxDeliveries(0)).hasMessageContaining("max-deliveries");
 		assertThatThrownBy(() -> new RedisStreamSubscription("s", "g", " ", entry -> {}))
 				.hasMessageContaining("consumer name");
+	}
+
+	@Test
+	@ExtendWith(OutputCaptureExtension.class)
+	void warnsWhenSeveralSubscriptionsShareAGroup(CapturedOutput output) {
+		var factory = RedisContainer.connectionFactory();
+		var redis = RedisContainer.template(factory);
+		var stream = "s-" + UUID.randomUUID();
+		var consumers = new RedisStreamConsumers(redis,
+				List.of(new RedisStreamSubscription(stream, "g", "c1", entry -> {}),
+						new RedisStreamSubscription(stream, "g", "c2", entry -> {})), FAST);
+
+		consumers.start();
+		consumers.stop();
+
+		assertThat(output).contains("Group g of stream " + stream + " has 2 subscriptions");
+		factory.destroy();
 	}
 
 	private static List<String> consumerNames(StringRedisTemplate redis, String stream, String group) {

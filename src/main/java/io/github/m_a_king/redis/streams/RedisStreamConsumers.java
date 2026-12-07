@@ -1,6 +1,7 @@
 package io.github.m_a_king.redis.streams;
 
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -9,6 +10,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -74,6 +76,7 @@ public class RedisStreamConsumers implements SmartLifecycle {
 		if (running != null || active.isEmpty()) {
 			return;
 		}
+		verifyTogether(active.stream().map(ActiveSubscription::subscription).toList());
 		active.forEach(each -> {
 			reader.createGroupIfAbsent(each.subscription());
 			entryHandler.verifySupported(each.subscription());
@@ -117,6 +120,29 @@ public class RedisStreamConsumers implements SmartLifecycle {
 		if (current.readers().isTerminated() && current.reclaimWorkers().isTerminated()) {
 			removeConsumers(current.active());
 		}
+	}
+
+	// Only what this application can see of itself. Subscriptions of other applications are theirs to match.
+	private static void verifyTogether(List<RedisStreamSubscription> subscriptions) {
+		var modesByStream = subscriptions.stream()
+				.collect(Collectors.groupingBy(RedisStreamSubscription::stream, LinkedHashMap::new,
+						Collectors.mapping(RedisStreamSubscription::acknowledgeMode, Collectors.toSet())));
+		modesByStream.forEach((stream, modes) -> {
+			if (modes.contains(AcknowledgeMode.ACKNOWLEDGE_AND_DELETE) && modes.contains(AcknowledgeMode.ACKNOWLEDGE)) {
+				throw new IllegalStateException("Stream " + stream + " has subscriptions that acknowledge and delete and "
+						+ "others that only acknowledge. An entry the deleting group acknowledged first would never be "
+						+ "deleted, so every group of a stream needs ACKNOWLEDGE_AND_DELETE");
+			}
+		});
+		var listenersByGroup = subscriptions.stream()
+				.collect(Collectors.groupingBy(each -> List.of(each.stream(), each.group()), LinkedHashMap::new,
+						Collectors.counting()));
+		listenersByGroup.forEach((group, listeners) -> {
+			if (listeners > 1) {
+				log.warn("Group {} of stream {} has {} subscriptions. Each entry goes to only one of them", group.get(1),
+						group.get(0), listeners);
+			}
+		});
 	}
 
 	@Override
