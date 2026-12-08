@@ -79,6 +79,7 @@ class RedisStreamReader {
 	 */
 	void read(ActiveSubscription active, BooleanSupplier stopped, BooleanSupplier cancelled) {
 		RedisConnection connection = null;
+		var failedReads = 0;
 		try {
 			while (!stopped.getAsBoolean()) {
 				try {
@@ -86,6 +87,11 @@ class RedisStreamReader {
 						connection = redis.getRequiredConnectionFactory().getConnection();
 					}
 					var batch = nextBatch(connection, active.subscription());
+					if (failedReads > 0) {
+						log.info("Reading stream {} again after {} failed attempt(s)", active.subscription().stream(),
+								failedReads);
+						failedReads = 0;
+					}
 					if (!keepsConnection) {
 						close(connection);
 						connection = null;
@@ -97,6 +103,7 @@ class RedisStreamReader {
 					close(connection);
 					connection = null;
 					if (!stopped.getAsBoolean()) {
+						failedReads++;
 						recover(active.subscription(), e);
 					}
 				}

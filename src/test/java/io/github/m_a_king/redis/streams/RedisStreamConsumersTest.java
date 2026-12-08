@@ -949,7 +949,8 @@ class RedisStreamConsumersTest {
 	}
 
 	@Test
-	void readsOnANewConnectionAfterTheOneItKeptFailed() throws Exception {
+	@ExtendWith(OutputCaptureExtension.class)
+	void readsOnANewConnectionAfterTheOneItKeptFailed(CapturedOutput output) throws Exception {
 		var withoutReconnecting = LettuceClientConfiguration.builder()
 				.clientOptions(io.lettuce.core.ClientOptions.builder().autoReconnect(false).build())
 				.build();
@@ -979,6 +980,8 @@ class RedisStreamConsumersTest {
 
 		assertThat(reading).hasSize(1);
 		assertThat(received.poll(5, TimeUnit.SECONDS)).isEqualTo("1");
+		assertThat(output).contains("Could not read stream " + stream)
+				.contains("Reading stream " + stream + " again after");
 		consumers.stop();
 		factory.destroy();
 		observerFactory.destroy();
