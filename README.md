@@ -22,7 +22,7 @@ dependencies {
 </dependency>
 ```
 
-Your application brings Spring Data Redis itself, for example with `spring-boot-starter-data-redis`.
+Your application brings Spring Data Redis itself, for example with `spring-boot-starter-data-redis`. What changed between versions is in the [releases](https://github.com/m-a-king/spring-redis-streams/releases).
 
 ## Usage
 
@@ -57,13 +57,18 @@ You get:
 - **Graceful shutdown.** Entries being handled can finish before the Redis connection closes.
 - **No leftover consumers.** An instance removes its name from the group when it stops, and on start the names of instances that died over an hour ago. A name that still holds pending entries is kept.
 
-Delivery is at least once, so the listener must tolerate the same entry more than once. [What to expect](#what-to-expect) lists when that happens.
+## Before you rely on it
 
-A listener gets the new entries of its subscription one at a time. A retried or taken-over entry arrives on another thread and can overlap with one of those, so the method must be thread-safe.
+Four things every listener has to be built for:
 
-Give every application its own group name. Instances of one application share a group and split its entries; two applications sharing one would each see only part of them. Within one application, two subscriptions to the same group of the same stream split the entries the same way, which is logged as a warning at startup.
+1. **The same entry can arrive more than once.** Delivery is at least once. Make the listener idempotent.
+2. **The listener must be thread-safe.** New entries arrive one at a time, but a retried or taken-over entry arrives on another thread and can overlap with one of them.
+3. **Every application needs its own group name.** Instances of one application share a group and split its entries. Two applications sharing a group would each see only part of them.
+4. **A new group reads the stream from the beginning.** A group that does not exist yet is created at startup and gets everything the stream already holds, not only what is added afterwards.
 
-### Acknowledgement
+[What to expect](#what-to-expect) has the rest.
+
+## Acknowledgement
 
 `acknowledgeMode` on the annotation, or `withAcknowledgeMode(...)` on a subscription, changes what happens to a handled entry:
 
@@ -73,11 +78,18 @@ Give every application its own group name. Instances of one application share a 
 | `ACKNOWLEDGE_AND_DELETE` | Acknowledged, and deleted if no other group still has to acknowledge it. Needs Redis 8.2 |
 | `MANUAL` | Nothing, your listener acknowledges before it returns. An entry still pending after that is delivered again |
 
-`ACKNOWLEDGE_AND_DELETE` only empties a stream when **every group of that stream uses it**. Redis deletes an entry at the moment a group acknowledges it and no other group is waiting for it. A group that merely acknowledges does not delete, so an entry it acknowledges last stays forever. An application whose own subscriptions to one stream mix `ACKNOWLEDGE_AND_DELETE` and `ACKNOWLEDGE` does not start. Groups of other applications cannot be checked, and neither can a `MANUAL` listener, which has to acknowledge with `XACKDEL ... ACKED` itself.
+**`ACKNOWLEDGE_AND_DELETE` only empties a stream when every group of that stream uses it.**
 
-### Retries
+- Redis deletes an entry at the moment a group acknowledges it and no other group is waiting for it.
+- A group that merely acknowledges does not delete, so an entry it acknowledges last stays forever.
+- An application whose own subscriptions to one stream mix `ACKNOWLEDGE_AND_DELETE` and `ACKNOWLEDGE` does not start.
+- Groups of other applications cannot be checked. Neither can a `MANUAL` listener, which has to acknowledge with `XACKDEL ... ACKED` itself.
 
-An entry whose listener threw stays pending, and a later scan delivers it again. Redis has no way to reject an entry, so this is the same mechanism that takes over the entries of an instance that died. The wait before another delivery starts at `abandoned-after` and is multiplied by `backoff-multiplier` for every delivery the entry already had, up to `max-backoff`. With the defaults:
+## Retries
+
+An entry whose listener threw stays pending, and a later scan delivers it again. Redis has no way to reject an entry, so this is the same mechanism that takes over the entries of an instance that died.
+
+The wait before another delivery starts at `abandoned-after` and is multiplied by `backoff-multiplier` for every delivery the entry already had, up to `max-backoff`. With the defaults:
 
 | Delivery | Wait since the one before |
 |---|---|
@@ -88,7 +100,10 @@ An entry whose listener threw stays pending, and a later scan delivers it again.
 | 6 | 8m |
 | 7 to 10 | 10m each |
 
-The wait counts from about the moment the listener failed, and a delivery happens at the first scan after it, so `interval` is the granularity: with the defaults the second delivery comes 30 to 60 seconds after the failure. Set `backoff-multiplier` to `1` for the same wait every time. For retries faster than a scan, retry inside the listener.
+- The wait counts from about the moment the listener failed.
+- A delivery happens at the first scan after the wait, so `interval` is the granularity. With the defaults the second delivery comes 30 to 60 seconds after the failure.
+- Set `backoff-multiplier` to `1` for the same wait every time.
+- For retries faster than a scan, retry inside the listener.
 
 ### Entries that keep failing
 
@@ -108,24 +123,67 @@ ExhaustedEntryHandler orderFailures(Failures failures) {
 
 On a subscription bean use `withExhaustedHandler(...)`.
 
-The entry leaves the pending list when the handler returns. Without a handler an error is logged instead. This library does not delete the entry from the stream in either case, but another group using `ACKNOWLEDGE_AND_DELETE` can.
+- The entry leaves the pending list when the handler returns. Without a handler an error is logged instead.
+- The entry stays in the stream in either case. Delete it in the handler if it should go. Another group using `ACKNOWLEDGE_AND_DELETE` can delete it as well.
+- An entry is given up on `abandoned-after` after its last delivery, without the longer wait of a retry.
+- Reading an entry counts as a delivery even when the instance stops before the listener runs, so keep the limit well above 1.
 
-Reading an entry counts as a delivery even when the instance stops before the listener runs, so keep the limit well above 1.
+## What to expect
 
-### What to expect
+### In every application
 
-- **Duplicates.** An entry arrives again when an instance stopped right before acknowledging it. It can even be handled by two instances at once: when one was paused or cut off from Redis for longer than `abandoned-after`, another takes its entries over, and the first one carries on with them when it comes back.
+- **Duplicates.** An entry arrives again when an instance stopped right before acknowledging it.
 - **Slow listeners keep their entries.** An entry is not taken over while the instance that read it still works on it, or on an entry read together with it, however long that takes. Give a listener that can hang a timeout of its own, or everything read with that entry waits until the instance stops.
-- **A dead instance is told apart only by time.** Its entries wait like failed ones do: `abandoned-after` if they were delivered once, longer if they had failed before.
-- **Giving up does not wait.** An entry that used up its deliveries is given up on `abandoned-after` after its last delivery.
-- **Entries deleted from under an instance are still handled.** When an entry an instance read is trimmed or deleted before its turn, the instance may hold the only copy and hands it to the listener anyway. With `ACKNOWLEDGE_AND_DELETE` that can be an entry another instance already finished.
-- **Exhausted entries stay in the stream.** They are acknowledged, not deleted. Delete them in the `ExhaustedEntryHandler` if they should go.
-- **A new group starts at the beginning.** A group that does not exist yet is created at startup and reads everything the stream holds, not only what is added afterwards. The same happens when a group is deleted while the application runs: it is created again and reads the stream from the start.
 - **A failing listener slows its subscription down.** After every listener exception the subscription pauses for `retry-delay` before the next entry, so a broken dependency is not hammered.
-- **One connection per subscription with Lettuce.** A blocking read cannot share a connection. Without a connection pool every subscription keeps one of its own for reading. With a pool it borrows one for each read and returns it before the listener runs. If the connection it keeps dies without the network noticing, that subscription stands still for one command timeout (`spring.data.redis.timeout`) and then reads on a new one.
 - **Redis must be reachable at startup.** Groups are created then, and the application does not start without it.
+- **One connection per subscription with Lettuce.** A blocking read cannot share a connection. Without a connection pool every subscription keeps one of its own for reading. With a pool it borrows one for each read and returns it before the listener runs.
+
+### Rarely
+
+- **An entry handled by two instances at once.** When an instance was paused or cut off from Redis for longer than `abandoned-after`, another takes its entries over, and the first one carries on with them when it comes back.
+- **A read that fails once after the network changed.** If the connection a subscription keeps dies without the network noticing, that subscription stands still for one command timeout (`spring.data.redis.timeout`) and then reads on a new one. See [Operating it](#operating-it) for how that looks in the log.
+- **A dead instance is told apart only by time.** Its entries wait like failed ones do: `abandoned-after` if they were delivered once, longer if they had failed before.
+- **Entries deleted from under an instance are still handled.** When an entry an instance read is trimmed or deleted before its turn, the instance may hold the only copy and hands it to the listener anyway. With `ACKNOWLEDGE_AND_DELETE` that can be an entry another instance already finished.
+- **A group deleted while the application runs** is created again and reads the stream from the start.
+- **Two subscriptions of one application to the same group** split its entries like two applications would. This is logged as a warning at startup.
+
+## Operating it
+
+The library reports through the log, with loggers under `io.github.m_a_king.redis.streams`.
+
+| Level | Message starts with | Meaning |
+|---|---|---|
+| ERROR | `Could not read stream` | A read failed: Redis could not be reached, the connection died or the group is gone. The subscription tries again after `retry-delay` |
+| INFO | `Reading stream ... again after N failed attempt(s)` | Reading works again. Logged once after failed reads |
+| ERROR | `Could not handle entry` | The listener threw. The entry stays pending and is retried |
+| WARN | `Could not handle taken-over entry` | The listener threw again on a retry or on an entry taken over from another instance |
+| ERROR | `Giving up on entry` | An entry used up its deliveries and no `ExhaustedEntryHandler` is set |
+| WARN | `Could not take over entries` | A scan for abandoned entries failed. The next scan tries again |
+| WARN | `Could not renew` | Entries being handled could not be kept. Another instance may take them over and handle them too |
+| WARN | `Could not remove unused consumers` | Consumer names could not be cleaned up. Harmless: a later start removes them |
+| WARN | `Could not recreate group` | The group is missing and could not be created again. Reading keeps failing until it can |
+
+What to alert on:
+
+- **`Giving up on entry`, every time.** The listener will not see that entry again.
+- **`Could not read stream`, when it repeats.** A single line followed by `Reading stream ... again` is a connection that was replaced, for example after the network of the host was restarted. Lines that keep coming without that line mean Redis cannot be reached.
+- **`Could not handle entry`, by rate.** One is a retry. Many are a listener or a dependency that is down.
+
+Pending entries are the other signal. `XPENDING <stream> <group>` shows how many entries wait for an acknowledgement and how often each was delivered.
 
 ## Configuration
+
+Every property has a default, so none is required:
+
+```yaml
+redis-streams:
+  consumer:
+    batch-size: 10
+    stop-timeout: 10s
+  reclaim:
+    abandoned-after: 30s
+    max-deliveries: 10
+```
 
 | Property | Default | Meaning |
 |---|---|---|
@@ -152,11 +210,10 @@ RedisStreamConsumers reportConsumers(@Qualifier("reports") StringRedisTemplate r
 }
 ```
 
-Do not declare those subscriptions as beans, or they run on the primary connection too. `@RedisStreamListener` methods always use the primary connection.
-
-Declare the primary `StringRedisTemplate` yourself as well and mark it `@Primary`. Spring Boot stops creating its own once the application defines one, and the only one left would be taken for the primary.
-
-`RedisStreamsProperties.defaults()` gives the default settings in code, and its `with...` methods change single values.
+- Do not declare those subscriptions as beans, or they run on the primary connection too.
+- `@RedisStreamListener` methods always use the primary connection.
+- Declare the primary `StringRedisTemplate` yourself as well and mark it `@Primary`. Spring Boot stops creating its own once the application defines one, and the only one left would be taken for the primary.
+- `RedisStreamsProperties.defaults()` gives the default settings in code, and its `with...` methods change single values.
 
 ## Compatibility
 
