@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "io.github.m-a-king"
-version = "1.0.1"
+version = "1.0.2"
 
 tasks.withType<JavaCompile>().configureEach {
     options.release = 17
